@@ -1,3 +1,4 @@
+using Glide.Core.Navigation;
 using Glide.Core.Workspace;
 
 namespace Glide.Core;
@@ -25,7 +26,7 @@ public sealed class ImageNavigator
         if (!string.IsNullOrWhiteSpace(directory) && Directory.Exists(directory))
         {
             _order = ImageSortOrder.CreateComparer();
-            _paths.AddRange(ImageSortOrder.Sort(PendingDeleteHideList.Filter(Directory.EnumerateFiles(directory)).Where(IsSupported), _order));
+            _paths.AddRange(ImageSortOrder.Sort(PendingDeleteHideList.Filter(Directory.EnumerateFiles(directory)).Where(IsNavigable), _order));
         }
 
         Index = _paths.FindIndex(p => string.Equals(p, full, StringComparison.OrdinalIgnoreCase));
@@ -94,7 +95,7 @@ public sealed class ImageNavigator
         foreach (var raw in added)
         {
             var full = Path.GetFullPath(raw);
-            if (!IsSupported(full) || PendingDeleteHideList.IsHidden(full)) continue;
+            if (!IsNavigable(full) || PendingDeleteHideList.IsHidden(full)) continue;
             var pos = BinarySearch(full);
             if (pos >= 0) continue;
             // Fall back to a linear dedupe for case-variant paths.
@@ -142,7 +143,7 @@ public sealed class ImageNavigator
         if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory)) return [full];
         var order = ImageSortOrder.CreateComparer();
         if (maxCount is not > 0)
-            return ImageSortOrder.Sort(PendingDeleteHideList.Filter(Directory.EnumerateFiles(directory)).Where(IsSupported), order);
+            return ImageSortOrder.Sort(PendingDeleteHideList.Filter(Directory.EnumerateFiles(directory)).Where(IsNavigable), order);
 
         var limit = Math.Max(1, maxCount.Value);
         if (limit == 1) return [full];
@@ -158,7 +159,7 @@ public sealed class ImageNavigator
 
         foreach (var candidate in PendingDeleteHideList.Filter(Directory.EnumerateFiles(directory)))
         {
-            if (!IsSupported(candidate) || string.Equals(candidate, full, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!IsNavigable(candidate) || string.Equals(candidate, full, StringComparison.OrdinalIgnoreCase)) continue;
             var comparison = order.Compare(candidate, full);
             if (comparison < 0)
             {
@@ -223,5 +224,12 @@ public sealed class ImageNavigator
         return Current;
     }
 
+    /// <summary>A picture Glide can open. Use this for a file the user opens directly and for the Explorer tab.</summary>
     public static bool IsSupported(string path) => ImageFormatRegistry.IsSupported(path);
+
+    /// <summary>
+    /// A supported picture that also passes the file-type filter chosen in Settings (<see cref="NavigationTypeFilter"/>).
+    /// Use this wherever the picture list for next / previous is built; a file opened directly bypasses it.
+    /// </summary>
+    public static bool IsNavigable(string path) => ImageFormatRegistry.IsSupported(path) && NavigationTypeFilter.Allows(path);
 }

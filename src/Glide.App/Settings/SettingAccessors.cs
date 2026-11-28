@@ -110,6 +110,7 @@ internal static class SettingAccessors
         ["tabs.closeEmptyAfterDetach"] = Bool(s => s.CloseEmptyWindowAfterDetach, (s, v) => s.CloseEmptyWindowAfterDetach = v),
         ["tabs.detachedHome"] = Bool(s => s.DetachedWindowHomeTab, (s, v) => s.DetachedWindowHomeTab = v),
         ["explorer.showHidden"] = Bool(s => s.ExplorerShowHiddenFiles, (s, v) => s.ExplorerShowHiddenFiles = v),
+        ["explorer.folderPreviews"] = Bool(s => s.ExplorerFolderPreviews, (s, v) => s.ExplorerFolderPreviews = v),
         ["explorer.itemInfoTooltip"] = Bool(s => s.ExplorerItemInfoTooltip, (s, v) => s.ExplorerItemInfoTooltip = v),
         ["explorer.addressBarOverPictures"] = Bool(s => s.ShowAddressBarOverPictures, (s, v) => s.ShowAddressBarOverPictures = v),
         ["explorer.infoDate"] = Bool(s => s.ExplorerInfoDate, (s, v) => s.ExplorerInfoDate = v),
@@ -179,6 +180,7 @@ internal static class SettingAccessors
         ["status.fitScope"] = Text(s => s.StatusFitScope, (s, v) => s.StatusFitScope = v),
         ["slideshow.direction"] = Text(s => s.SlideshowDirection, (s, v) => s.SlideshowDirection = v),
         ["navigation.sortOrder"] = Text(s => s.NavigationSortOrder, (s, v) => s.NavigationSortOrder = v),
+        ["navigation.fileTypeFilterMode"] = Text(s => s.NavigationFileTypeFilterMode, (s, v) => s.NavigationFileTypeFilterMode = v),
         ["tabs.cycleOrder"] = Text(s => s.TabCycleOrder, (s, v) => s.TabCycleOrder = v),
         ["tabs.tooltipTextSize"] = Text(s => s.TabToolTipTextSize, (s, v) => s.TabToolTipTextSize = v),
         ["tabs.position"] = Text(s => s.TabStripPosition, (s, v) => s.TabStripPosition = v),
@@ -187,6 +189,7 @@ internal static class SettingAccessors
         ["explorer.scrollMode"] = Text(s => s.ExplorerScrollMode, (s, v) => s.ExplorerScrollMode = v),
         ["explorer.locateOpensIn"] = Text(s => s.ExplorerLocateOpensIn, (s, v) => s.ExplorerLocateOpensIn = v),
         ["explorer.backReturnsToImage"] = Text(s => s.ExplorerBackReturnsToImage, (s, v) => s.ExplorerBackReturnsToImage = v),
+        ["explorer.folderPreviewStyle"] = Text(s => s.ExplorerFolderPreviewStyle, (s, v) => s.ExplorerFolderPreviewStyle = v),
         ["explorer.defaultView"] = Text(s => s.ExplorerDefaultView, (s, v) => s.ExplorerDefaultView = v),
         ["tabs.lastTabBehavior"] = Text(s => s.LastTabCloseBehavior, (s, v) => s.LastTabCloseBehavior = v),
         ["tabs.homePage"] = Text(s => s.HomePageMode, (s, v) => s.HomePageMode = v),
@@ -255,6 +258,7 @@ internal static class SettingAccessors
         ["general.historySize"] = Int(s => s.HistorySize, (s, v) => s.HistorySize = v),
         ["general.openFileDefaultDirectory"] = Str(s => s.OpenFileDefaultDirectory, (s, v) => s.OpenFileDefaultDirectory = v),
         ["navigation.rateLimitMs"] = Int(s => s.NavigationRateLimitMs, (s, v) => s.NavigationRateLimitMs = v),
+        ["navigation.fileTypeFilterExtensions"] = Str(s => s.NavigationFileTypeFilterExtensions, (s, v) => s.NavigationFileTypeFilterExtensions = v),
         ["general.newExplorerTabLastLocation"] = Flag(s => s.NewExplorerTabsUseLastLocation, (s, v) => s.NewExplorerTabsUseLastLocation = v),
         ["general.newExplorerTabDefaultDirectory"] = Str(s => s.NewExplorerTabDefaultDirectory, (s, v) => s.NewExplorerTabDefaultDirectory = v),
         ["appearance.explorerTheme"] = Str(s => s.ExplorerThemeChoice, (s, v) => s.ExplorerThemeChoice = v),
@@ -355,6 +359,9 @@ internal static class SettingAccessors
             case "explorer.backReturnsToImage":
                 state.ExplorerBackReturnsToImage = Glide.Core.Navigation.ExplorerBackReturnModes.Normalize(state.ExplorerBackReturnsToImage);
                 break;
+            case "explorer.folderPreviewStyle":
+                state.ExplorerFolderPreviewStyle = Glide.Core.Settings.FolderPreviewStyles.Normalize(state.ExplorerFolderPreviewStyle);
+                break;
             case "explorer.defaultView":
                 state.ExplorerDefaultView = ExplorerDefaultViews.Normalize(state.ExplorerDefaultView);
                 break;
@@ -363,6 +370,9 @@ internal static class SettingAccessors
                 break;
             case "navigation.sortOrder":
                 state.NavigationSortOrder = Glide.Core.ImageSortOrder.NormalizeDisplayName(state.NavigationSortOrder);
+                break;
+            case "navigation.fileTypeFilterMode":
+                state.NavigationFileTypeFilterMode = Glide.Core.Navigation.NavigationTypeFilterModes.Normalize(state.NavigationFileTypeFilterMode);
                 break;
             case "tabs.newTabPositionKey":
                 state.NewTabPositionKey = Glide.Core.Workspace.NewTabKeys.Normalize(state.NewTabPositionKey);

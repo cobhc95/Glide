@@ -386,6 +386,18 @@ public partial class MainWindow
         NotifyViewerStatusChanged();
     }
 
+    /// <summary>
+    /// Activates the file-type filter chosen in Settings (GitHub issue #6). When it changed, the open folder's picture list is
+    /// rebuilt in the background so next / previous follow it at once; the current picture stays shown even if it is filtered out.
+    /// </summary>
+    private void ApplyNavigationTypeFilter()
+    {
+        var wanted = Glide.Core.Navigation.NavigationTypeFilter.SpecFor(NavigationOptionsView.FileTypeFilterMode, NavigationOptionsView.FileTypeFilterExtensions);
+        if (wanted.SameAs(Glide.Core.Navigation.NavigationTypeFilter.Current)) return;
+        Glide.Core.Navigation.NavigationTypeFilter.Current = wanted;
+        if (_navigator.Current is not null) _ = RefreshCurrentFolderIndexAtBoundaryAsync();
+    }
+
     private void ApplySettingsFromDialog(GlideSettingsState state, bool commit)
     {
         var previousTabToolTipSize = _settings.TabToolTipTextSize;
@@ -409,6 +421,7 @@ public partial class MainWindow
         UpdateService.Current?.SettingsChanged(_settings);
         SettingsService.Publish(_settings, delta);
         ApplyNavigationSortOrder();
+        ApplyNavigationTypeFilter();
         if (!TryApplyRoutedSettingEffects(delta)) ApplySettingsVisuals();
         UpdateGifStatusUi();
         // changing the tab tooltip size in Settings shows the current tab's tooltip at the new size.

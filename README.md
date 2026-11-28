@@ -6,7 +6,7 @@
 
 ![Glide main window: an image with the stacked status bar, Back and Forward title-bar buttons and tab strip](docs/screenshots/5.0/hero.jpg)
 
-**Glide is a Windows image viewer built to feel instant**: tabs and multiple windows, a built-in Explorer tab, 196 recognised file extensions (131 decode on a clean Windows install with nothing else installed), Save As to about 30 formats, printing, overlays, a hotkey or gesture for almost everything, and Explorer thumbnails. No telemetry, no .NET runtime to install.
+**Glide is a Windows image viewer built to feel instant**: tabs and multiple windows, a built-in Explorer tab, 196 recognised file extensions (132 decode on a clean Windows install with nothing else installed, PDF pages included), Save As to about 30 formats, printing, overlays, a hotkey or gesture for almost everything, and Explorer thumbnails. No telemetry, no .NET runtime to install.
 
 [Download](#download-and-install) · [What changed in 5.2.0](#what-changed-in-520) · [Performance](#performance) · [Feature tour](#feature-tour) · [Shortcuts](#default-shortcuts) · [Formats](#formats) · [Build](#building-from-source) · [Docs](#documentation)
 
@@ -151,6 +151,7 @@ All rebindable in Settings > Mouse & keyboard. *Glide default* preset:
 | Fit image / window / width / height / actual size | `Shift+W` / `4` / `2` / `1` / `3` |
 | Rotate, flip | `L` / `R`, `H` / `V` |
 | GIF pause, previous / next frame | `P`, `,` / `.` |
+| PDF previous / next page (several pages) | `Shift+Page Up` / `Shift+Page Down`, also `,` / `.` |
 | Slideshow, image info | `S`, `I` |
 | Open file / folder / Settings | `Ctrl+O` / `Ctrl+Shift+O` / `Ctrl+,` |
 | New / close / restore / duplicate tab | `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` / `Ctrl+Shift+K` |
@@ -163,7 +164,7 @@ All rebindable in Settings > Mouse & keyboard. *Glide default* preset:
 
 ## Formats
 
-196 recognised extensions; whether one opens depends on its route (built-in decoder, codec module, WIC, Shell preview or optional codec). Added in 5.0.7: headerless DIB, Apple ICNS, Sun raster, XWD, DPX and OpenEXR DWAA/DWAB. Full route map: [format-coverage.md](docs/format-coverage.md).
+196 recognised extensions; whether one opens depends on its route (built-in decoder, codec module, WIC, Shell preview or optional codec). Added in 5.0.7: headerless DIB, Apple ICNS, Sun raster, XWD, DPX and OpenEXR DWAA/DWAB. Full route map: [format-coverage.md](docs/format-coverage.md). PDF pages are drawn by the PDF engine that ships with Windows 10 / 11 (nothing is bundled): page 1 on its Explorer tile, all pages in the viewer; Glide never takes over `.pdf` as the default app or the Explorer thumbnail.
 
 <details>
 <summary><strong>All 196 extensions</strong></summary>

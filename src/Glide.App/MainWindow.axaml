@@ -102,6 +102,7 @@
             <TextBlock x:Name="CornerCounterText" Text="[0/0]" Foreground="#D9FFFFFF" FontSize="13" FontWeight="SemiBold"/>
           </Grid>
           <TextBlock x:Name="FolderCounterText" HorizontalAlignment="Right"/>
+          <TextBlock x:Name="PdfPageText" HorizontalAlignment="Right" IsVisible="False"/>
           </StackPanel>
         </Border>
 

@@ -416,6 +416,10 @@ public partial class MainWindow
         Image? thumbnailTarget = null;
         Control? thumbnailFallback = null;
         var thumbnailWidth = 0;
+        // 5.2.2: a folder tile in the thumbnail views shows the flat theme-coloured folder (the host); with picture previews on, the host is
+        // filled with the folder and its pictures once they are known (a folder without pictures keeps the plain folder).
+        Panel? folderPreviewHost = null;
+        var folderPreviewSize = (Width: 0, Height: 0);
         Control content;
         // Icon-mode captions wrap and always end a clipped name with an ellipsis (see CaptionTextBlock).
         var nameBlock = ExplorerViewModes.IsIconMode(mode) ? new Glide.App.Controls.CaptionTextBlock() : new TextBlock();
@@ -477,6 +481,13 @@ public partial class MainWindow
                 thumbnailFallback = glyph;
                 thumbnailWidth = previewWidth;
             }
+            else if (directory)
+            {
+                folderPreviewHost = new Panel { IsHitTestVisible = false };
+                folderPreviewHost.Children.Add(FolderPreviewVisual.BuildPlain(previewWidth, previewHeight, ExplorerFolderPalette(), tiny: false));
+                previewBorder.Child = folderPreviewHost;
+                folderPreviewSize = (previewWidth, previewHeight);
+            }
             else previewBorder.Child = glyph;
             panel.Children.Add(previewBorder);
             if (tileInfo.Lines > 0)
@@ -504,13 +515,20 @@ public partial class MainWindow
                 HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Center,
                 VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center
             };
-            host.Children.Add(glyph);
+            if (!directory) host.Children.Add(glyph);
             if (!directory && entry.IsImage && CanUseBrowserThumbnailDecoder(path))
             {
                 thumbnailTarget = new Image { Tag = path, Stretch = Stretch.UniformToFill };
                 host.Children.Add(thumbnailTarget);
                 thumbnailFallback = glyph;
                 thumbnailWidth = previewWidth;
+            }
+            else if (directory)
+            {
+                folderPreviewHost = new Panel { IsHitTestVisible = false };
+                folderPreviewHost.Children.Add(FolderPreviewVisual.BuildPlain(previewWidth, previewHeight, ExplorerFolderPalette(), tiny: true));
+                host.Children.Add(folderPreviewHost);
+                folderPreviewSize = (previewWidth, previewHeight);
             }
             Grid.SetColumn(nameHost, 1);
             grid.Children.Add(host);
@@ -616,6 +634,8 @@ public partial class MainWindow
             var (priority, order) = ExplorerThumbnailRank(entry);
             _ = LoadBrowserThumbnailAsync(entry, thumbnailTarget, thumbnailFallback, thumbnailWidth, token, generation, priority, order);
         }
+        if (folderPreviewHost is not null && ExplorerShowsFolderPreviews(mode))
+            StartExplorerFolderPreview(entry, folderPreviewHost, mode, folderPreviewSize.Width, folderPreviewSize.Height, token, generation);
     }
 
     /// <summary>
@@ -680,7 +700,7 @@ public partial class MainWindow
     /// <summary>Settings applied: tiles are rebuilt (and resized) when the chosen info lines changed.</summary>
     private void ApplyExplorerTileInfo()
     {
-        if (_browserSurface is null || ExplorerTileInfoView == _explorerAppliedTileInfo) return;
+        if (_browserSurface is null || (ExplorerTileInfoView == _explorerAppliedTileInfo && ExplorerFolderPreviewView == _explorerAppliedFolderPreview)) return;
         // Like a view-mode change: retire the realized tiles and rebuild them at the new height.
         _explorerRefreshTask = ApplyExplorerViewAsync();
     }
@@ -730,6 +750,7 @@ public partial class MainWindow
         if (_browserSurface is null) return;
         var (width, height) = ExplorerViewModes.TileSize(_browserViewMode, ExplorerInfoLines);
         var details = _browserViewMode == ExplorerViewModes.Details;
+        _explorerAppliedFolderPreview = ExplorerFolderPreviewView;
         // Replacing the layout makes ItemsRepeater re-realize every tile (and drops focus from an inline editor).
         if (_explorerAppliedLayoutMode == _browserViewMode && _explorerAppliedTileInfo == ExplorerTileInfoView) { UpdateExplorerDetailsHeader(); return; }
         _explorerAppliedLayoutMode = _browserViewMode;

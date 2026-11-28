@@ -121,8 +121,16 @@ public sealed class GlideIconView : Control
             case "Down":
                 L(5.5, 10.5, 12, 17.5); L(12, 17.5, 18.5, 10.5); L(12, 5.5, 12, 17.5); break;
             case "Refresh":
-                // Open circular arrow: a clockwise arc with a gap at the top and the head at its end.
-                Arc(12, 12, 7, -50, 250); Head(12 + 7 * Math.Cos(250 * Math.PI / 180), 12 + 7 * Math.Sin(250 * Math.PI / 180), 0.94, -0.34); break;
+                // 5.2.2: a three-quarter circle (clockwise, from 25 to 300 degrees) ending in a small solid triangle head, like the Windows refresh.
+                {
+                    Arc(12, 12, 7.8, 25, 300);
+                    var endX = 12 + 7.8 * Math.Cos(300 * Math.PI / 180);
+                    var endY = 12 + 7.8 * Math.Sin(300 * Math.PI / 180);
+                    const double dx = 0.866, dy = 0.5; // clockwise tangent at 300 degrees
+                    context.DrawGeometry(brush, null, Poly(P, (endX + dx * 3.3, endY + dy * 3.3),
+                        (endX - dx * 2.7 - dy * 3.6, endY - dy * 2.7 + dx * 3.6), (endX - dx * 2.7 + dy * 3.6, endY - dy * 2.7 - dx * 3.6)));
+                }
+                break;
             case "Reset":
                 // Open counter-clockwise circular arrow (restore / start fresh): the mirror image of Refresh.
                 Arc(12, 12, 7, 230, -70); Head(12 + 7 * Math.Cos(-70 * Math.PI / 180), 12 + 7 * Math.Sin(-70 * Math.PI / 180), -0.94, -0.34); break;

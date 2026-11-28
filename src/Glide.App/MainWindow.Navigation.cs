@@ -379,7 +379,7 @@ public partial class MainWindow
                 else _gifPlayer?.Stop();
                 // Re-evaluate on every image change: Stop() only reports when it had a state, and a GIF player
                 // whose presentation was superseded no longer has an animation without raising StateChanged.
-                UpdateGifStatusUi();
+                UpdatePdfPageUi(); // 5.2.2: also the "Page 2 / 5" line and (through UpdateGifStatusUi) the frame buttons of a PDF
                 UpdateMissingFileIndicator(null);
             }
 
@@ -573,7 +573,7 @@ public partial class MainWindow
             foreach (var direction in new[] { -1, 1 })
             {
                 var result = await SiblingFolderNavigationService.FindAsync(
-                    currentPath, direction, options, forceFirstImage: true, ImageNavigator.IsSupported);
+                    currentPath, direction, options, forceFirstImage: true, ImageNavigator.IsNavigable);
                 if (result is null) continue;
                 var targets = result.Images.Take(count).ToArray();
                 await _loader.WarmAsync(targets);
@@ -790,22 +790,26 @@ public partial class MainWindow
         var player = _gifPlayer;
         var has = player?.HasAnimation == true;
         var paused = player?.IsPaused == true;
+        // 5.2.2: a PDF with several pages uses the two frame buttons as page buttons (stopping at the first and the last page).
+        var pdfPath = PdfPagingActive ? _presentedPath : null;
+        var pdfCount = pdfPath is null ? 0 : PdfPageRenderer.GetPageCount(pdfPath);
+        var pdfPage = pdfPath is null ? 0 : Math.Clamp(PdfPageRenderer.GetSelectedPage(pdfPath), 0, Math.Max(0, pdfCount - 1));
         // By default the group is always there and greyed out without an animated GIF, so the bar
         // keeps its size while browsing; "Show GIF controls only on GIFs" restores the old show/hide.
-        var visible = has || !StatusBarOptionsView.GifControlsOnlyOnGifs;
+        var visible = has || pdfPath is not null || !StatusBarOptionsView.GifControlsOnlyOnGifs;
         var changed = GifGroup.IsVisible != visible;
         GifGroup.IsVisible = visible;
-        GifPreviousFrameButton.IsEnabled = has;
+        GifPreviousFrameButton.IsEnabled = has || (pdfPath is not null && pdfPage > 0);
         GifPlayPauseButton.IsEnabled = has;
-        GifNextFrameButton.IsEnabled = has;
+        GifNextFrameButton.IsEnabled = has || (pdfPath is not null && pdfPage < pdfCount - 1);
         if (GifPlayPauseIcon is not null) GifPlayPauseIcon.Kind = paused ? "Play" : "Pause";
         void Tip(Control control, string text, GlideCommand command)
         {
             ToolTip.SetTip(control, $"{text} ({ShortcutFor(command)})");
         }
         Tip(GifPlayPauseButton, !has ? "GIF playback (only for animated GIFs)" : paused ? "Play GIF" : "Pause GIF", GlideCommand.GifPlayPause);
-        Tip(GifPreviousFrameButton, has ? $"Previous GIF frame ({player!.FrameIndex + 1}/{player.FrameCount})" : "Previous GIF frame", GlideCommand.GifPreviousFrame);
-        Tip(GifNextFrameButton, has ? $"Next GIF frame ({player!.FrameIndex + 1}/{player.FrameCount})" : "Next GIF frame", GlideCommand.GifNextFrame);
+        Tip(GifPreviousFrameButton, pdfPath is not null ? $"Previous PDF page ({pdfPage + 1}/{pdfCount})" : has ? $"Previous GIF frame ({player!.FrameIndex + 1}/{player.FrameCount})" : "Previous GIF frame", GlideCommand.GifPreviousFrame);
+        Tip(GifNextFrameButton, pdfPath is not null ? $"Next PDF page ({pdfPage + 1}/{pdfCount})" : has ? $"Next GIF frame ({player!.FrameIndex + 1}/{player.FrameCount})" : "Next GIF frame", GlideCommand.GifNextFrame);
         if (changed) ApplyStatusBarSize();
     }
 
@@ -1331,7 +1335,7 @@ public partial class MainWindow
                 direction,
                 SiblingFolderOptions(direction, forceDirectionalEdge),
                 forceFirstImage,
-                ImageNavigator.IsSupported);
+                ImageNavigator.IsNavigable);
         }
         catch (OperationCanceledException) { return null; }
         catch (Exception ex)

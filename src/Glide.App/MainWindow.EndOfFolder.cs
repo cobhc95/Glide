@@ -85,7 +85,7 @@ public partial class MainWindow
         string? nextName = null;
         try
         {
-            var next = await SiblingFolderNavigationService.FindAsync(current, direction, SiblingFolderOptions(direction), false, ImageNavigator.IsSupported);
+            var next = await SiblingFolderNavigationService.FindAsync(current, direction, SiblingFolderOptions(direction), false, ImageNavigator.IsNavigable);
             nextName = next is null ? null : Path.GetFileName(next.Folder.TrimEnd(Path.DirectorySeparatorChar));
         }
         catch (Exception ex) when (ex is not OperationCanceledException)

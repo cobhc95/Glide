@@ -54,7 +54,7 @@ public sealed class ManagedFormatRoutingTests : IDisposable
     {
         foreach (var capability in CodecCapabilityRegistry.All.Where(c => c.Tier == CodecTier.BuiltIn && c.DecodeEnabled))
         {
-            if (capability.Extension is ".svg" or ".svgz") continue;
+            if (capability.Extension is ".svg" or ".svgz" or ".pdf") continue; // vector / document routes of their own (Svg.Skia, the Windows PDF engine)
             Assert.True(BuiltInRasterDecoder.CanDecode("x" + capability.Extension), capability.Extension);
         }
     }

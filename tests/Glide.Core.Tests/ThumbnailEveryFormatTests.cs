@@ -346,8 +346,10 @@ public sealed class ThumbnailEveryFormatTests : IDisposable
     {
         foreach (var extension in new[] { ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".webp", ".jxr", ".wdp", ".hdp" })
             Assert.True(ThumbnailRoutes.CanThumbnail("x" + extension), extension);
-        foreach (var extension in new[] { ".txt", ".pdf", ".mp4", ".zip", ".dwg", ".skp", ".eps", "" })
+        foreach (var extension in new[] { ".txt", ".mp4", ".zip", ".dwg", ".skp", ".eps", "" })
             Assert.False(ThumbnailRoutes.CanThumbnail("x" + extension), extension);
+        // 5.2.2: the viewer draws PDF pages with the PDF engine of Windows, so a PDF tile shows its first page.
+        Assert.Equal(ThumbnailRoute.Pdf, ThumbnailRoutes.RouteFor("x.pdf"));
         Assert.Null(ThumbnailDecode.DecodeUncached(_dir.Combine("notes.txt"), TileWidth));
     }
 

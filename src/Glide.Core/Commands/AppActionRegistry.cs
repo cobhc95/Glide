@@ -279,6 +279,12 @@ public static class AppActionRegistry
         // 5.1.7 (issue #4): the tag sidebar. Works in image and Explorer tabs; with tags switched off it says where to turn them on. Ctrl+Shift+G (free) so it is reachable; the Explorer and viewer context menus list it while tags are on.
         Cmd("tags.toggleSidebar", "Show / hide the tag sidebar", "File", GlideCommand.ToggleTagSidebar, ["Ctrl+Shift+G"],
             ["tag", "tags", "tagging", "sidebar", "label", "labels", "keywords"]) with { Icon = "Rename" },
+        // 5.2.2 (issue #6): PDF pages. Page Up / Page Down already mean Previous / Next image, so the pages get Shift+Page Up / Shift+Page Down;
+        // the frame keys (gif.previousFrame / gif.nextFrame, "," and ".") and the status-bar frame buttons turn pages too while a PDF is open.
+        Cmd("pdf.previousPage", "Previous PDF page", "Viewing", GlideCommand.PdfPreviousPage, ["Shift+PageUp"],
+            ["pdf", "page", "pages", "previous page", "document", "multi-page", "multipage", "frame"]),
+        Cmd("pdf.nextPage", "Next PDF page", "Viewing", GlideCommand.PdfNextPage, ["Shift+PageDown"],
+            ["pdf", "page", "pages", "next page", "document", "multi-page", "multipage", "frame"]),
         Cmd("explorer.showInWindows", "Show in Windows File Explorer", "Explorer", GlideCommand.ShowFolderInWindowsExplorer, [],
             ["windows explorer", "file explorer", "reveal", "open folder", "show this folder", "select file"]) with { Contexts = AppActionContexts.Explorer, Description = "Opens the folder in Windows File Explorer with the selected item selected." },
         Cmd("explorer.showInAlternative", "Show in alternative file manager", "Explorer", GlideCommand.ShowInAlternativeFileManager, [],
@@ -469,7 +475,7 @@ public static class AppActionRegistry
         "folder.previous", "folder.next", "navigation.toggleLoopFolder", "slideshow.startPause", "view.info", "view.rotateLeft", "view.rotateRight",
         "view.flipHorizontal", "view.flipVertical", "nav.next", "nav.previous", "nav.first", "nav.last", "view.fit",
         "view.fitWidth", "view.fitHeight", "view.fitWindow", "view.actual", "view.toggleFitActual", "view.zoomIn",
-        "view.zoomOut", "gif.playPause", "gif.previousFrame", "gif.nextFrame", "file.copyImage", "file.copyFile",
+        "view.zoomOut", "gif.playPause", "gif.previousFrame", "gif.nextFrame", "pdf.previousPage", "pdf.nextPage", "file.copyImage", "file.copyFile",
         "file.copyName", "file.copyFolder", "file.copyPath", "file.rename", "file.delete", "file.deletePermanently", "file.print", "file.save",
         // external.1-3 are not listed: they work in image AND Explorer tabs (in an Explorer tab on the selected image, see MainWindow.LaunchExternal).
         "file.saveAs", "nav.jumpForward10", "nav.jumpBack10", "view.zoom200",

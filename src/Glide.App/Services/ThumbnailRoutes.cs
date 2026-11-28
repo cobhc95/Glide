@@ -16,6 +16,8 @@ internal enum ThumbnailRoute
     NativeBridge,
     /// <summary>The vector rasteriser at tile size.</summary>
     Svg,
+    /// <summary>The first page of a PDF, drawn by the PDF engine of Windows (5.2.2).</summary>
+    Pdf,
     /// <summary>The bundled managed decoders (camera RAW embedded preview, PSD, EXR, HDR, TGA, PPM, QOI, DDS, ...), bounded to the tile.</summary>
     BuiltIn,
     /// <summary>A bundled codec plug-in (HEIC, AVIF, JPEG XL, JPEG 2000), its reduced-size decode.</summary>
@@ -83,6 +85,7 @@ internal static class ThumbnailRoutes
     {
         if (JpegFamily.Contains(extension)) return ThumbnailRoute.Jpeg;
         if (extension is ".svg" or ".svgz") return ThumbnailRoute.Svg;
+        if (extension == ".pdf") return ThumbnailRoute.Pdf;
         var probe = "x" + extension;
         if (NativeImageDecoder.SupportsNativeThumbnail(probe)) return ThumbnailRoute.NativeBridge;
         if (SkiaFamily.Contains(extension)) return ThumbnailRoute.Skia;

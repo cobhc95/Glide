@@ -41,6 +41,8 @@ internal static class ThumbnailCacheRefresher
         ThumbnailSettingsStore.Save(settings);
         if (!enabled)
             WindowsThumbnailRegistration.Unregister(perUser: true, Glide.Core.ImageFormatRegistry.Extensions, out _);
+        else
+            WindowsThumbnailRegistration.ReleaseUndecodableClaims(perUser: true); // 5.2.2: .pdf .eps .ai ... claimed by an earlier version
         var removed = Refresh();
         message = $"Explorer thumbnails {(enabled ? "on" : "off")}; thumbnail cache refresh requested ({removed} cache files removed).";
         return 0;

@@ -1068,10 +1068,20 @@ public sealed class ImageLoadCoordinator : IDisposable
         return (bitmap, bitmap.PixelSize.Width < source.Width || bitmap.PixelSize.Height < source.Height);
     }
 
+    private static bool TryProbePdf(string path, CancellationToken cancellationToken, out ImageDimensions dimensions)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var scope = ShellPreviewGuard.BeginAmbientCancellation(cancellationToken);
+        return PdfPageRenderer.TryProbeDimensions(path, out dimensions) && dimensions.IsValid;
+    }
+
     private async Task<ImageDimensions> ProbeDimensionsAsync(string path, Stream alreadyOpenStream, CancellationToken cancellationToken)
     {
         // Dedicated built-in decoders first (see ProbeDimensionsAsyncDirect for why).
         if (SvgDecoder.TryProbeDimensions(path, out var svg) && svg.IsValid) return svg;
+
+        // 5.2.2: a PDF's size is its page's (the Windows PDF engine, on its own worker under a time limit that also ends when the load is cancelled).
+        if (PdfPageRenderer.IsPdfPath(path) && TryProbePdf(path, cancellationToken, out var pdf)) return pdf;
 
         if (BuiltInRasterDecoder.TryProbeDimensions(path, out var raster) && raster.IsValid) return raster;
 

@@ -867,8 +867,10 @@ public partial class MainWindow
         actions[GlideCommand.JumpBack10] = () => NavigateMouseAsync(-10);
         actions[GlideCommand.ZoomTo200] = () => { Viewport.ZoomTo(2); return Task.CompletedTask; };
         actions[GlideCommand.GifPlayPause] =() => { _gifPlayer?.TogglePause(); return Task.CompletedTask; };
-        actions[GlideCommand.GifPreviousFrame] = () => { _gifPlayer?.Step(-1); return Task.CompletedTask; };
-        actions[GlideCommand.GifNextFrame] = () => { _gifPlayer?.Step(1); return Task.CompletedTask; };
+        actions[GlideCommand.GifPreviousFrame] = () => StepFrameOrPageAsync(-1);   // 5.2.2: a PDF turns pages with the frame keys too
+        actions[GlideCommand.GifNextFrame] = () => StepFrameOrPageAsync(1);
+        actions[GlideCommand.PdfPreviousPage] = () => StepPdfPageAsync(-1);
+        actions[GlideCommand.PdfNextPage] = () => StepPdfPageAsync(1);
         actions[GlideCommand.ToggleStatusSurface] = () => { ToggleStatusSurfaceCommand(); return Task.CompletedTask; };
         // 5.0.x registry: features that were reachable only from a button, menu item or gesture now have a
         // command (and therefore a hotkey row, a gesture entry and Settings search) of their own.

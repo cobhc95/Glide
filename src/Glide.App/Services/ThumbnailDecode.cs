@@ -95,6 +95,9 @@ internal static class ThumbnailDecode
             case ThumbnailRoute.Svg:
                 DecodingForTests?.Invoke(path);
                 return ThumbnailExtendedDecode.DecodeSvg(path, width);
+            case ThumbnailRoute.Pdf:
+                DecodingForTests?.Invoke(path);
+                return ThumbnailExtendedDecode.DecodePdf(path, width);
             case ThumbnailRoute.BuiltIn:
             {
                 DecodingForTests?.Invoke(path);

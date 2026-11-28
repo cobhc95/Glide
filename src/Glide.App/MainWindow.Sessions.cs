@@ -705,7 +705,7 @@ public partial class MainWindow
             try
             {
                 if (!Directory.Exists(folder)) return null;
-                var remaining = Glide.Core.Workspace.PendingDeleteHideList.Filter(Directory.EnumerateFiles(folder)).Where(ImageNavigator.IsSupported)
+                var remaining = Glide.Core.Workspace.PendingDeleteHideList.Filter(Directory.EnumerateFiles(folder)).Where(ImageNavigator.IsNavigable)
                     .OrderBy(p => p, Glide.Core.ImageSortOrder.CreateComparer()).ToList();
                 return remaining.Count > 0 ? remaining[Math.Min(oldIndex, remaining.Count - 1)] : null;
             }
@@ -763,6 +763,15 @@ public partial class MainWindow
             items.Add(Item(gif.IsPaused ? "Play GIF" : "Pause GIF", GlideCommand.GifPlayPause, true, gif.IsPaused ? "Play" : "Pause"));
             items.Add(Item("Previous frame", GlideCommand.GifPreviousFrame, true, "FramePrevious"));
             items.Add(Item("Next frame", GlideCommand.GifNextFrame, true, "FrameNext"));
+            items.Add(Separator());
+        }
+        // 5.2.2: the pages of a PDF with more than one page.
+        if (PdfPagingActive && _presentedPath is { } pdfPath)
+        {
+            var pdfPage = PdfPageRenderer.GetSelectedPage(pdfPath);
+            var pdfCount = PdfPageRenderer.GetPageCount(pdfPath);
+            items.Add(Item($"Previous page ({pdfPage + 1} / {pdfCount})", GlideCommand.PdfPreviousPage, pdfPage > 0, "FramePrevious"));
+            items.Add(Item($"Next page ({pdfPage + 1} / {pdfCount})", GlideCommand.PdfNextPage, pdfPage < pdfCount - 1, "FrameNext"));
             items.Add(Separator());
         }
 

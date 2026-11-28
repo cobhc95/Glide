@@ -12,6 +12,8 @@ public readonly struct NavigationOptions(GlideSettingsState settings)
 {
     public string SortOrder => settings.NavigationSortOrder;
     public bool SortDescending => settings.NavigationSortDescending;
+    public string FileTypeFilterMode => settings.NavigationFileTypeFilterMode;
+    public string FileTypeFilterExtensions => settings.NavigationFileTypeFilterExtensions;
     public string EndOfFolderAction => settings.EndOfFolderAction;
     public bool HierarchicalFolderTraversal => settings.HierarchicalFolderTraversal;
     public bool ConfirmHierarchicalFolderTraversal => settings.ConfirmHierarchicalFolderTraversal;
@@ -60,6 +62,8 @@ public readonly struct ExplorerOptions(GlideSettingsState settings)
     public string ThemeChoice => settings.ExplorerThemeChoice;
     public string DefaultView => settings.ExplorerDefaultView;
     public bool ShowHiddenFiles => settings.ExplorerShowHiddenFiles;
+    public bool FolderPreviews => settings.ExplorerFolderPreviews;
+    public string FolderPreviewStyle => settings.ExplorerFolderPreviewStyle;
     public bool KeepSelectionInView => settings.ExplorerKeepSelectionInView;
     public bool ClickToRename => settings.ExplorerClickToRename;
     public bool ShowOnlyImages => settings.ExplorerShowOnlyImages;

@@ -169,7 +169,9 @@ public sealed class DefaultViewerClaimTests
     {
         var handlers = new Dictionary<string, string> { [".heic"] = PhotoProvider };
         Assert.DoesNotContain(".heic", Recommended(handlers, Array.Empty<string>()));
-        Assert.Contains(".heic", Recommended(new Dictionary<string, string>(), Array.Empty<string>())); // gap filling is unchanged
+        // Gap filling is unchanged for what the provider decodes by itself; a codec-library format without the library is not claimed at all.
+        Assert.Contains(".qoi", Recommended(new Dictionary<string, string>(), Array.Empty<string>()));
+        Assert.DoesNotContain(".heic", Recommended(new Dictionary<string, string>(), Array.Empty<string>()));
     }
 
     [Fact]
@@ -181,7 +183,9 @@ public sealed class DefaultViewerClaimTests
         Assert.DoesNotContain(".heic", unsupported);
         Assert.DoesNotContain(".webp", unsupported);
         var all = WindowsThumbnailRegistration.ResolveExtensions(ThumbnailProviderMode.All, ImageFormatRegistry.Extensions, _ => ThirdParty, Array.Empty<string>());
-        Assert.Equal(ImageFormatRegistry.Extensions.Count, all.Count);
+        // "All" still overrides any handler, but only for suffixes the provider can decode (never .pdf .eps .ai ...).
+        Assert.Equal(WindowsFileAssociationRegistration.DefaultClaimCandidates(Array.Empty<string>()).Count, all.Count);
+        Assert.DoesNotContain(".pdf", all);
     }
 
     [Fact]

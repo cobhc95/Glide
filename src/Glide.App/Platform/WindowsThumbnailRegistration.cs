@@ -80,6 +80,11 @@ internal static class WindowsThumbnailRegistration
         Func<string, string?> existingHandler, IEnumerable<string> codecLibraryFormats, IEnumerable<string>? custom = null)
     {
         var codecFormats = new HashSet<string>(codecLibraryFormats, StringComparer.OrdinalIgnoreCase);
+        // Never a suffix the provider cannot decode (.pdf .eps .ai .dwg .cdr ...: recognised-only). Claiming one made Explorer lose the
+        // real PDF / EPS / AI thumbnail of whatever handler was there, and sent the viewer's own Shell lookup back to Glide's provider.
+        // Same rule as the default-viewer claim (GitHub issue #6).
+        var decodable = new HashSet<string>(WindowsFileAssociationRegistration.DefaultClaimCandidates(codecFormats), StringComparer.OrdinalIgnoreCase);
+        all = all.Where(decodable.Contains);
         bool Foreign(string extension)
         {
             var handler = existingHandler(extension);
@@ -93,7 +98,7 @@ internal static class WindowsThumbnailRegistration
         {
             ThumbnailProviderMode.All => all.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
             ThumbnailProviderMode.Custom => (custom ?? Array.Empty<string>())
-                .Where(ImageFormatRegistry.IsSupported)
+                .Where(decodable.Contains)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray(),
             ThumbnailProviderMode.UnsupportedOnly => all.Where(extension => !Foreign(extension)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
@@ -209,22 +214,16 @@ internal static class WindowsThumbnailRegistration
                         key.SetValue(PreviousHandlerValue, previous, RegistryValueKind.String);
                     key.SetValue(string.Empty, ProviderClsid, RegistryValueKind.String);
                 }
+                // The set is exactly this list: a claim an earlier version made on a suffix outside it (every recognised suffix, .pdf
+                // included, before 5.2.2) is given back - the handler Glide remembered returns, else Glide's entry goes.
+                var keep = new HashSet<string>(list, StringComparer.OrdinalIgnoreCase);
+                foreach (var extension in ImageFormatRegistry.Extensions)
+                    if (!keep.Contains(extension)) ReleaseClaim(hive, extension);
             }
             else
             {
                 hive.DeleteSubKeyTree(clsidPath, throwOnMissingSubKey: false);
-                foreach (var extension in list)
-                {
-                    using var key = hive.OpenSubKey($@"Software\Classes\{extension}\ShellEx\{ThumbnailHandlerGuid}", writable: true);
-                    if (key?.GetValue(string.Empty) is string value && value.Equals(ProviderClsid, StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (key.GetValue(PreviousHandlerValue) is string previous && IsClsid(previous))
-                            key.SetValue(string.Empty, previous, RegistryValueKind.String);
-                        else
-                            key.DeleteValue(string.Empty, throwOnMissingValue: false);
-                    }
-                    key?.DeleteValue(PreviousHandlerValue, throwOnMissingValue: false);
-                }
+                foreach (var extension in list) ReleaseClaim(hive, extension);
             }
 
             try { SHChangeNotify(ShcneAssocChanged, ShcnfIdList, IntPtr.Zero, IntPtr.Zero); } catch (Exception loggedEx) { Glide.Diagnostics.Runtime.LiveDiagnosticTrace.WriteException("thumbnails", "assoc_notify_failed", loggedEx); }
@@ -238,6 +237,60 @@ internal static class WindowsThumbnailRegistration
             message = $"Explorer thumbnail registration failed: {ex.Message}";
             return false;
         }
+    }
+
+    /// <summary>
+    /// Gives back one suffix: when Glide is its thumbnail handler in this hive, the handler Glide remembered is restored, else Glide's
+    /// entry is removed (and the key with it when nothing else is left, so an empty per-user key cannot shadow a machine-wide handler).
+    /// A suffix Glide does not own is left alone. Returns true when a claim was released.
+    /// </summary>
+    internal static bool ReleaseClaim(RegistryKey hive, string extension)
+    {
+        var path = $@"Software\Classes\{extension}\ShellEx\{ThumbnailHandlerGuid}";
+        var released = false;
+        var removeKey = false;
+        using (var key = hive.OpenSubKey(path, writable: true))
+        {
+            if (key is null) return false;
+            if (key.GetValue(string.Empty) is string value && value.Equals(ProviderClsid, StringComparison.OrdinalIgnoreCase))
+            {
+                if (key.GetValue(PreviousHandlerValue) is string previous && IsClsid(previous))
+                    key.SetValue(string.Empty, previous, RegistryValueKind.String);
+                else
+                    key.DeleteValue(string.Empty, throwOnMissingValue: false);
+                released = true;
+            }
+            key.DeleteValue(PreviousHandlerValue, throwOnMissingValue: false);
+            removeKey = released && key.ValueCount == 0 && key.SubKeyCount == 0;
+        }
+        if (removeKey) hive.DeleteSubKey(path, throwOnMissingSubKey: false);
+        return released;
+    }
+
+    /// <summary>
+    /// Releases every claim Glide holds on a suffix its provider cannot decode (.pdf .eps .ai ...), in this user's hive or
+    /// machine-wide (needs elevation), restoring the handler Glide had replaced when one was recorded. The CLSID registration and
+    /// the claims on decodable suffixes stay. Returns how many suffixes were released.
+    /// </summary>
+    public static int ReleaseUndecodableClaims(bool perUser)
+    {
+        if (!OperatingSystem.IsWindows()) return 0;
+        var released = 0;
+        try
+        {
+            var hive = perUser ? Registry.CurrentUser : Registry.LocalMachine;
+            var keep = new HashSet<string>(ExtensionsFor(ThumbnailProviderMode.All), StringComparer.OrdinalIgnoreCase);
+            foreach (var extension in ImageFormatRegistry.Extensions)
+            {
+                if (keep.Contains(extension)) continue;
+                try { if (ReleaseClaim(hive, extension)) released++; }
+                catch { /* one locked key must not stop the rest */ }
+            }
+            if (released > 0)
+                try { SHChangeNotify(ShcneAssocChanged, ShcnfIdList, IntPtr.Zero, IntPtr.Zero); } catch { /* the next shell refresh picks it up */ }
+        }
+        catch { /* best effort: a leftover claim only costs a missing thumbnail */ }
+        return released;
     }
 
     /// <summary>Named value next to the handler default that remembers the handler Glide replaced in that hive.</summary>

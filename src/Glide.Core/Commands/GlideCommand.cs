@@ -139,5 +139,9 @@ public enum GlideCommand
     /// <summary>Shows or hides the tag sidebar (Explorer tab and picture view); needs Settings > Tags > Enable tags. Appended (5.1.7, issue #4).</summary>
     ToggleTagSidebar,
     /// <summary>Overlay mode: turns "Preserve aspect ratio" on / off (off: the resize handles stretch the picture). Appended (5.1.7).</summary>
-    ToggleOverlayPreserveAspect
+    ToggleOverlayPreserveAspect,
+    /// <summary>Shows the previous page of the PDF in the viewer (the frame keys do the same while a PDF is open). Appended (5.2.2, issue #6).</summary>
+    PdfPreviousPage,
+    /// <summary>Shows the next page of the PDF in the viewer. Appended (5.2.2, issue #6).</summary>
+    PdfNextPage
 }

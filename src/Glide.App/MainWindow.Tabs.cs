@@ -110,11 +110,26 @@ public partial class MainWindow
         return true;
     }
 
+    /// <summary>
+    /// Rebuilds the tab strip. 5.2.2 (GitHub issue #6, tabs invisible after a freeze): the new tabs are built off to the side and put
+    /// in place in one step, so a failure part-way (or any re-entrant message-loop work while the UI thread recovers from a long
+    /// stall) can no longer leave the strip cleared and half-filled with only the new-tab button showing; on a failure the previous
+    /// tabs stay.
+    /// </summary>
     private void RebuildTabStrip()
     {
         if (TabStripPanel is null) return;
+        try { RebuildTabStripCore(); }
+        catch (Exception ex)
+        {
+            _diagnostics.Write("tabs", "tab_strip_rebuild_failed", new { error = ex.GetType().Name, ex.Message });
+        }
+    }
+
+    private void RebuildTabStripCore()
+    {
         _tabStripCache = null;
-        TabStripPanel.Children.Clear();
+        var built = new List<Border>(_workspace.Tabs.Count);
         _workspace.ClosedHistoryLimit = Math.Clamp(_settings.ClosedTabHistoryLimit, 1, 100);
         var (preferred, sideTabs, edgeHitTabs) = ComputeTabStripMetrics();
         _tabStrip.TouchUnlessCycling(TabIds, _workspace.Active?.Id);
@@ -258,7 +273,7 @@ public partial class MainWindow
                 if (TryResizeTabPreviewWithWheel(container, tabToolTip, e)) e.Handled = true;
             }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
             ToolTip.SetTip(close, "Close tab");
-            TabStripPanel.Children.Add(container);
+            built.Add(container);
             cacheItems.Add((container, titleText, shape.TextOffset));
             if (active)
             {
@@ -266,6 +281,9 @@ public partial class MainWindow
                 Dispatcher.UIThread.Post(() => { if (activeContainer.IsAttachedToVisualTree()) activeContainer.BringIntoView(); }, DispatcherPriority.Loaded);
             }
         }
+        // Swap in one step (a collection reset): the old tabs went through no half-built state.
+        TabStripPanel.Children.Clear();
+        TabStripPanel.Children.AddRange(built);
         _tabStripCache = new TabStripCache(_workspace.Active?.Id, edgeHitTabs, TabShape.Of(preferred, active: true), TabShape.Of(preferred, active: false), cacheItems);
         Dispatcher.UIThread.Post(UpdateTabOverflowButtons, DispatcherPriority.Render);
         LayoutTitleBarTextOverlay();
@@ -1452,7 +1470,7 @@ public partial class MainWindow
     {
         if (!Directory.Exists(folder)) return;
         string? first = null;
-        try { first = Glide.Core.Workspace.PendingDeleteHideList.Filter(Directory.EnumerateFiles(folder)).Where(ImageNavigator.IsSupported).OrderBy(p => p, Glide.Core.ImageSortOrder.CreateComparer()).FirstOrDefault(); } catch { /* unreadable folder: no first image is chosen */ }
+        try { first = Glide.Core.Workspace.PendingDeleteHideList.Filter(Directory.EnumerateFiles(folder)).Where(ImageNavigator.IsNavigable).OrderBy(p => p, Glide.Core.ImageSortOrder.CreateComparer()).FirstOrDefault(); } catch { /* unreadable folder: no first image is chosen */ }
         if (first is not null) await OpenAsImageTabAsync(first);
     }
 

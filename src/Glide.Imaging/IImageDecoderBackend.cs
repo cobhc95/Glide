@@ -30,12 +30,18 @@ public interface IImageDecoderBackend
 
     Task<Bitmap> DecodeFullAsync(Stream stream, string? sourcePath, CancellationToken cancellationToken = default)
     {
+        // The token also reaches the synchronous decode, so a Shell call (ShellPreviewGuard) stops waiting when the user moves on.
         if (Thread.CurrentThread.IsThreadPoolThread)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            using var scope = ShellPreviewGuard.BeginAmbientCancellation(cancellationToken);
             return Task.FromResult(DecodeFull(stream, sourcePath));
         }
-        return Task.Run(() => DecodeFull(stream, sourcePath), cancellationToken);
+        return Task.Run(() =>
+        {
+            using var scope = ShellPreviewGuard.BeginAmbientCancellation(cancellationToken);
+            return DecodeFull(stream, sourcePath);
+        }, cancellationToken);
     }
 
     Task<Bitmap> DecodePreviewAsync(Stream stream, ImageDimensions source, int longestSide, BitmapInterpolationMode interpolationMode, string? sourcePath, CancellationToken cancellationToken = default)
@@ -43,9 +49,14 @@ public interface IImageDecoderBackend
         if (Thread.CurrentThread.IsThreadPoolThread)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            using var scope = ShellPreviewGuard.BeginAmbientCancellation(cancellationToken);
             return Task.FromResult(DecodePreview(stream, source, longestSide, interpolationMode, sourcePath));
         }
-        return Task.Run(() => DecodePreview(stream, source, longestSide, interpolationMode, sourcePath), cancellationToken);
+        return Task.Run(() =>
+        {
+            using var scope = ShellPreviewGuard.BeginAmbientCancellation(cancellationToken);
+            return DecodePreview(stream, source, longestSide, interpolationMode, sourcePath);
+        }, cancellationToken);
     }
 }
 
@@ -76,6 +87,9 @@ public sealed class AvaloniaImageDecoderBackend : IImageDecoderBackend, IPathOpt
             if (GlidePerformanceTrace.Enabled) GlidePerformanceTrace.Mark("svg_full_decode_hit", sourcePath);
             return svgFull;
         }
+        // 5.2.2: PDF pages through the PDF engine of Windows (nominal size; any failure other than a password falls through to the
+        // Shell preview below, under its own time limit).
+        if (PdfPageRenderer.IsPdfPath(sourcePath) && TryPdfPage(sourcePath!, 0, 0, out var pdfFull)) return pdfFull!;
         // Bundled managed decoders for the long tail of simple raster formats (TGA, PCX, PNM/PAM,
         // QOI, HDR, WBMP, XBM, XPM, SGI) that neither Skia nor WIC can be relied on for.
         if (BuiltInRasterDecoder.CanDecode(sourcePath) &&
@@ -152,6 +166,8 @@ public sealed class AvaloniaImageDecoderBackend : IImageDecoderBackend, IPathOpt
         // Vector SVG renders directly at the requested preview resolution.
         if (SvgDecoder.IsSvgPath(sourcePath) && SvgDecoder.TryDecode(sourcePath!, longestSide, out var svgPreview) && svgPreview is not null)
             return svgPreview;
+        // 5.2.2: a PDF page rendered to fit the requested size (see DecodeFull for the failure rules).
+        if (PdfPageRenderer.IsPdfPath(sourcePath) && TryPdfPage(sourcePath!, longestSide, longestSide, out var pdfPreview)) return pdfPreview!;
         // Bundled managed raster decoders (bounded decode) before falling back to Skia.
         if (BuiltInRasterDecoder.CanDecode(sourcePath) &&
             BuiltInRasterDecoder.TryDecodeBounded(sourcePath!, longestSide, out var builtInPreview) && builtInPreview is not null)
@@ -182,8 +198,28 @@ public sealed class AvaloniaImageDecoderBackend : IImageDecoderBackend, IPathOpt
         }
     }
 
+    /// <summary>
+    /// 5.2.2: one page of a PDF through the Windows PDF engine (the page the viewer shows; <paramref name="boxWidth"/> x
+    /// <paramref name="boxHeight"/> when both are positive, else the nominal size). False = nothing to show from this route (damaged
+    /// file, engine missing, too large, timed out): the caller goes on to the Shell preview. A password-protected document throws,
+    /// because no other route can open it either. Cancellation of the decode that asked throws <see cref="OperationCanceledException"/>.
+    /// </summary>
+    private static bool TryPdfPage(string path, int boxWidth, int boxHeight, out Bitmap? bitmap)
+    {
+        var status = PdfPageRenderer.TryRenderSelected(path, boxWidth, boxHeight, out bitmap);
+        if (status == PdfRenderStatus.PasswordProtected)
+            throw new InvalidDataException("This PDF is password protected, so Glide cannot display it.");
+        if (status == PdfRenderStatus.Ok && bitmap is not null)
+        {
+            if (GlidePerformanceTrace.Enabled) GlidePerformanceTrace.Mark("pdf_page_ready", $"output={bitmap.PixelSize.Width}x{bitmap.PixelSize.Height}");
+            return true;
+        }
+        return false;
+    }
+
     public bool SupportsPathPreview(string path) =>
         SvgDecoder.IsSvgPath(path) ||
+        PdfPageRenderer.IsPdfPath(path) ||
         BuiltInRasterDecoder.CanDecode(path) ||
         (OperatingSystem.IsWindows() && ImageFormatRegistry.IsSupported(path));
 
@@ -197,12 +233,14 @@ public sealed class AvaloniaImageDecoderBackend : IImageDecoderBackend, IPathOpt
         if (Thread.CurrentThread.IsThreadPoolThread)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            using var scope = ShellPreviewGuard.BeginAmbientCancellation(cancellationToken);
             return Task.FromResult(TryDecodePreviewFromPathCore(path, source, maxWidth, maxHeight, progressiveColorFirstPreview));
         }
 
         return Task.Run<PathPreviewDecodeResult?>(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
+            using var scope = ShellPreviewGuard.BeginAmbientCancellation(cancellationToken);
             return TryDecodePreviewFromPathCore(path, source, maxWidth, maxHeight, progressiveColorFirstPreview);
         }, cancellationToken);
     }
@@ -221,6 +259,15 @@ public sealed class AvaloniaImageDecoderBackend : IImageDecoderBackend, IPathOpt
                 return new PathPreviewDecodeResult(svgBitmap, true, "svg-vector");
             }
             return null;
+        }
+        // 5.2.2: a PDF page rendered by the Windows PDF engine to fit the preview box; the full size follows through the refinement.
+        // No picture here (damaged, timed out, engine missing) sends the load on to the stream decode and its Shell fallback.
+        if (PdfPageRenderer.IsPdfPath(path))
+        {
+            if (!TryPdfPage(path, maxWidth, maxHeight, out var pdfBitmap) || pdfBitmap is null) return null;
+            var sourcePixels = (long)Math.Max(1, source.Width) * Math.Max(1, source.Height);
+            var outputPixels = (long)pdfBitmap.PixelSize.Width * pdfBitmap.PixelSize.Height;
+            return new PathPreviewDecodeResult(pdfBitmap, outputPixels < sourcePixels, "pdf-page");
         }
         // Bundled managed raster decoders (bounded decode) for the long tail of simple formats.
         if (BuiltInRasterDecoder.CanDecode(path))
@@ -286,7 +333,7 @@ public sealed class AvaloniaImageDecoderBackend : IImageDecoderBackend, IPathOpt
         // thumbnail. INCACHEONLY forbids extraction, so this never turns into hidden foreground
         // decode work. Tiny/icon-like cache entries are rejected and the normal codec path wins.
         var shellStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-        if (NativeImageDecoder.TryDecodeShellCachedBounded(path, maxWidth, maxHeight, out var cached) &&
+        if (NativeImageDecoder.TryDecodeShellCachedBoundedGuarded(path, maxWidth, maxHeight, out var cached) &&
             IsUsefulCachedPreview(cached, source, maxWidth, maxHeight))
         {
             var cachedPixels = (long)cached.PixelSize.Width * cached.PixelSize.Height;
@@ -429,10 +476,45 @@ public static partial class NativeImageDecoder
     public static bool TryDecode(string path, out Bitmap bitmap) => TryDecode(path, 0, out bitmap);
     public static bool TryDecode(string path, int maxLongestSide, out Bitmap bitmap)
         => TryDecodeCore(path, maxLongestSide, shell: false, out bitmap);
+    /// <summary>
+    /// The Windows Shell's own thumbnail / preview (PDF, EPS, AI ...), the last resort for a format nothing in-process can draw.
+    /// 5.2.2 (GitHub issue #6): runs on a dedicated single-threaded-apartment worker under <see cref="ShellPreviewGuard.Timeout"/>
+    /// (see <see cref="ShellPreviewGuard"/>); a file whose handler outlived the limit is remembered and answers false at once. A file
+    /// whose thumbnail handler is Glide's own provider is not asked at all (<see cref="ShellThumbnailHandlers.IsGlideProvider"/>).
+    /// </summary>
     public static bool TryDecodeShellPreview(string path, int maxLongestSide, out Bitmap bitmap)
-        => TryDecodeCore(path, maxLongestSide, shell: true, out bitmap);
+    {
+        bitmap = null!;
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(path)) return false;
+        // Glide's own thumbnail provider would answer: it has no decoder the viewer did not already try (GitHub issue #6).
+        if (ShellThumbnailHandlers.IsGlideProvider(path)) return false;
+        Bitmap? taken = null;
+        var ok = ShellPreviewGuard.TryRun(path, () =>
+            ShellDecodeOverrideForTests is { } fake ? fake(path, maxLongestSide, maxLongestSide)
+                : TryDecodeCore(path, maxLongestSide, shell: true, out var shell) ? shell : null, out taken);
+        if (ok) bitmap = taken!;
+        return ok;
+    }
+
+    /// <summary>Unbounded cache-only lookup for hot paths that have their own watchdog (the Explorer thumbnail scheduler).</summary>
     public static bool TryDecodeShellCachedBounded(string path, int maxWidth, int maxHeight, out Bitmap bitmap)
         => TryDecodeShellCachedBoundedCore(path, maxWidth, maxHeight, out bitmap);
+
+    /// <summary>The cache-only lookup under the same time limit and failure memory as <see cref="TryDecodeShellPreview"/> (viewer first view, tab hover previews).</summary>
+    public static bool TryDecodeShellCachedBoundedGuarded(string path, int maxWidth, int maxHeight, out Bitmap bitmap)
+    {
+        bitmap = null!;
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(path)) return false;
+        Bitmap? taken = null;
+        var ok = ShellPreviewGuard.TryRun(path, () =>
+            ShellDecodeOverrideForTests is { } fake ? fake(path, maxWidth, maxHeight)
+                : TryDecodeShellCachedBoundedCore(path, maxWidth, maxHeight, out var cached) ? cached : null, out taken);
+        if (ok) bitmap = taken!;
+        return ok;
+    }
+
+    /// <summary>Test seam: replaces the Shell call itself (path, max width, max height) so a test can make it sleep or hang.</summary>
+    internal static Func<string, int, int, Bitmap?>? ShellDecodeOverrideForTests { get; set; }
     public static bool TryDecodeBounded(string path, int maxWidth, int maxHeight, out Bitmap bitmap)
         => TryDecodeBoundedCore(path, maxWidth, maxHeight, true, out bitmap);
     public static bool TryDecodeBounded(string path, int maxWidth, int maxHeight, bool progressiveColorFirstPreview, out Bitmap bitmap)

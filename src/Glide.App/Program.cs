@@ -239,6 +239,7 @@ internal static partial class Program
     {
         var settings = SettingsStore.Load();
         Glide.Core.ImageSortOrder.Current = Glide.Core.ImageSortOrder.SpecFor(settings.NavigationSortOrder, settings.NavigationSortDescending);
+        Glide.Core.Navigation.NavigationTypeFilter.Current = Glide.Core.Navigation.NavigationTypeFilter.SpecFor(settings.NavigationFileTypeFilterMode, settings.NavigationFileTypeFilterExtensions);
         return settings;
     }
 

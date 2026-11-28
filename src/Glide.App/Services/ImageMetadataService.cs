@@ -35,6 +35,9 @@ public static class ImageMetadataService
             OverlayNavigationTrace.Mark(OverlayNavigationTrace.Kind.MetadataFallbackEnd,
                 a: metadata.HasExif ? 1 : 0, b: metadata.Width, detail: Path.GetExtension(path));
         }
+        // 5.2.2: the page count of a PDF is known from its first render (never an extra read of the document here).
+        if (metadata.FrameCount is null && PdfPageRenderer.IsPdfPath(path) && PdfPageRenderer.GetPageCount(path) is var pdfPages and > 0)
+            metadata = metadata with { FrameCount = pdfPages };
         if (metadata.FrameCount is null)
         {
             OverlayNavigationTrace.Mark(OverlayNavigationTrace.Kind.MetadataFramesStart, detail: Path.GetExtension(path));

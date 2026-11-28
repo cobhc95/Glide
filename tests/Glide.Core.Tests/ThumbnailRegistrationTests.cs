@@ -10,9 +10,17 @@ namespace Glide.Core.Tests;
 public sealed class ThumbnailRegistrationTests
 {
     [Fact]
-    public void All_mode_covers_every_supported_extension()
-        => Assert.Equal(ImageFormatRegistry.Extensions.Count,
-                        WindowsThumbnailRegistration.ExtensionsFor(ThumbnailProviderMode.All).Count);
+    public void All_mode_covers_every_extension_the_provider_can_decode_and_no_other()
+    {
+        var codec = BundledCodecLibraries.AvailableExtensions(Path.Combine(AppContext.BaseDirectory, BundledCodecLibraries.FolderName));
+        var decodable = WindowsFileAssociationRegistration.DefaultClaimCandidates(codec).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var all = WindowsThumbnailRegistration.ExtensionsFor(ThumbnailProviderMode.All).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Assert.NotEmpty(all);
+        Assert.True(all.IsSubsetOf(decodable), "claimed but not decodable: " + string.Join(' ', all.Except(decodable)));
+        Assert.Contains(".jpg", all);
+        Assert.Contains(".webp", all);
+        Assert.Contains(".tga", all);
+    }
 
     [Fact]
     public void Custom_mode_keeps_only_supported_extensions()

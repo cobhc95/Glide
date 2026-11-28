@@ -613,6 +613,7 @@ public static class SettingsStore
             // "Windows File Explorer" is kept.
             loaded.ShowInExplorerTarget = ShowInExplorerTargets.Normalize(loaded.ShowInExplorerTarget);
             loaded.ExplorerDefaultView = ExplorerDefaultViews.Normalize(loaded.ExplorerDefaultView);
+            loaded.ExplorerFolderPreviewStyle = Glide.Core.Settings.FolderPreviewStyles.Normalize(loaded.ExplorerFolderPreviewStyle);
             loaded.ExplorerLocateOpensIn = Glide.Core.Navigation.ExplorerLocateTargets.Normalize(loaded.ExplorerLocateOpensIn);
         loaded.ExplorerBackReturnsToImage = Glide.Core.Navigation.ExplorerBackReturnModes.Normalize(loaded.ExplorerBackReturnsToImage);
 
@@ -696,6 +697,8 @@ public static class SettingsStore
             loaded.StatusRevealZoneExpand = Glide.Core.StatusBarAutoHide.NormalizeRevealZoneExpand(loaded.StatusRevealZoneExpand);
             loaded.SlideshowLeftClickAction = Glide.Core.Settings.SlideshowLeftClickActions.Normalize(loaded.SlideshowLeftClickAction);
             loaded.NavigationSortOrder = Glide.Core.ImageSortOrder.NormalizeDisplayName(loaded.NavigationSortOrder);
+            loaded.NavigationFileTypeFilterMode = Glide.Core.Navigation.NavigationTypeFilterModes.Normalize(loaded.NavigationFileTypeFilterMode);
+            loaded.NavigationFileTypeFilterExtensions = Glide.Core.Navigation.NavigationTypeFilter.NormalizeExtensions(loaded.NavigationFileTypeFilterExtensions);
             // Stage B: loading no longer activates the sort order (a persistence side effect); Program does it explicitly.
             loaded.SelectionBufferWindowedPercent = Math.Clamp(loaded.SelectionBufferWindowedPercent, 0, 100);
             loaded.SelectionBufferMaximizedPercent = Math.Clamp(loaded.SelectionBufferMaximizedPercent, 0, 100);

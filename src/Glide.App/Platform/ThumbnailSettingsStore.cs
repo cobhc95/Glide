@@ -22,9 +22,10 @@ internal sealed record ThumbnailSettings(
     /// <summary>
     /// Revision of the defaults a settings file was written under. 1 (5.2.0): Glide takes over all supported formats
     /// and Fast is the default quality; a file below it that still holds the old defaults (Recommended + Balanced)
-    /// is moved to the new ones once (<see cref="ThumbnailSettingsStore.MigrateDefaults"/>).
+    /// is moved to the new ones once (<see cref="ThumbnailSettingsStore.MigrateDefaults"/>). 2 (5.2.2): the provider no longer claims
+    /// suffixes it cannot decode (.pdf .eps .ai ...); a file below it releases the claims earlier versions made (GitHub issue #6).
     /// </summary>
-    public const int CurrentDefaultsRevision = 1;
+    public const int CurrentDefaultsRevision = 2;
 
     public static ThumbnailSettings Default { get; } = new(
         Enabled: true,
@@ -118,7 +119,8 @@ internal static class ThumbnailSettingsStore
     internal static ThumbnailSettings MigrateDefaults(ThumbnailSettings settings)
     {
         if (settings.DefaultsRevision >= ThumbnailSettings.CurrentDefaultsRevision) return settings;
-        var moved = settings.Mode == ThumbnailProviderMode.Recommended && settings.Quality == "Balanced"
+        // Only a file from before 5.2.0 holds the old defaults; a Recommended + Balanced chosen on purpose later is kept.
+        var moved = settings.DefaultsRevision < 1 && settings.Mode == ThumbnailProviderMode.Recommended && settings.Quality == "Balanced"
             ? settings with { Mode = ThumbnailProviderMode.All, Quality = "Fast" }
             : settings;
         return moved with { DefaultsRevision = ThumbnailSettings.CurrentDefaultsRevision };
@@ -137,6 +139,8 @@ internal static class ThumbnailSettingsStore
             var stored = JsonSerializer.Deserialize(File.ReadAllText(SettingsPath), AppJsonContext.Default.ThumbnailSettings);
             if (stored is null || stored.DefaultsRevision >= ThumbnailSettings.CurrentDefaultsRevision) return;
             var before = Normalize(stored);
+            // 5.2.2: give back the claims earlier versions made on suffixes the provider cannot decode (.pdf ...), whatever the mode.
+            if (OperatingSystem.IsWindows()) WindowsThumbnailRegistration.ReleaseUndecodableClaims(perUser: true);
             var migrated = MigrateDefaults(before);
             var changed = migrated.Mode != before.Mode || migrated.Quality != before.Quality;
             if (migrated.Enabled && changed && WindowsThumbnailRegistration.ProviderDllPresent)

@@ -19,6 +19,10 @@ public sealed record GlideSettingsState
     // Order of the images in a folder for next / previous (see Glide.Core.ImageSortOrder). Default matches Windows Explorer.
     public string NavigationSortOrder { get; set; } = "Name (like Explorer)";
     public bool NavigationSortDescending { get; set; }
+    // File-type filter for next / previous (GitHub issue #6): a NavigationTypeFilterModes name and the extensions it lists
+    // (stored as ".pdf, .eps"). Off by default. A file opened directly and the Explorer tab ignore it.
+    public string NavigationFileTypeFilterMode { get; set; } = Glide.Core.Navigation.NavigationTypeFilterModes.Off;
+    public string NavigationFileTypeFilterExtensions { get; set; } = string.Empty;
     public int HistorySize { get; set; } = 8;
     public bool RememberWindowPlacement { get; set; } = true;
     public bool ReuseSingleInstance { get; set; } = true;
@@ -183,6 +187,10 @@ public sealed record GlideSettingsState
     // Explorer tab (4.8.0) view and filter preferences.
     public string ExplorerDefaultView { get; set; } = "Large thumbnails";
     public bool ExplorerShowHiddenFiles { get; set; }
+    /// <summary>5.2.2: folder tiles in the Explorer tab show some of the pictures inside (explorer.folderPreviews).</summary>
+    public bool ExplorerFolderPreviews { get; set; } = true;
+    /// <summary>5.2.2: "Folder with photos" or "Picture grid (2 x 2)" (explorer.folderPreviewStyle, see <see cref="FolderPreviewStyles"/>).</summary>
+    public string ExplorerFolderPreviewStyle { get; set; } = FolderPreviewStyles.Default;
     // 5.0.6: off = changing the sort keeps the scroll position; on = the view scrolls to the selected item.
     public bool ExplorerKeepSelectionInView { get; set; }
     // 5.0.6: click the name of the single selected item (slowly, not a double-click) to rename it, as in Windows Explorer.

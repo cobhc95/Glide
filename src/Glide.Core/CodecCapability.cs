@@ -41,6 +41,10 @@ public static class CodecCapabilityRegistry
         ".dcm", ".dicom", ".ima", ".nii", ".nii.gz", ".fits", ".fit", ".fts", ".fts.gz",
         ".ora", ".kra", ".pdn", ".xcf",
         ".ktx", ".ktx2", ".pvr", ".astc",
+        // 5.2.2: PDF pages through the PDF engine built into Windows 10 / 11 (Windows.Data.Pdf drawn by Direct2D, Glide.Native).
+        // Nothing is bundled. Decoding it does not make Glide the default app or thumbnail handler of .pdf: see
+        // WindowsFileAssociationRegistration.NeverClaimed.
+        ".pdf",
     }.Concat(CameraRawPreviewExtensions), StringComparer.OrdinalIgnoreCase);
 
     private static readonly object ExternalGate = new();
@@ -114,6 +118,7 @@ public static class CodecCapabilityRegistry
     private static string BuiltInProviderName(string ext) => ext switch
     {
         ".svg" or ".svgz" => "Glide vector (Svg.Skia)",
+        ".pdf" => "Windows built-in PDF engine (Windows.Data.Pdf)",
         ".exr" => "Glide built-in OpenEXR decoder",
         ".dcm" or ".dicom" or ".ima" or ".nii" or ".nii.gz" or ".fits" or ".fit" or ".fts" or ".fts.gz" => "Glide built-in scientific/medical decoder",
         ".ora" or ".kra" or ".pdn" or ".xcf" => "Glide built-in layered-document decoder",

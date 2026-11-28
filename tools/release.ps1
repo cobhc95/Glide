@@ -105,7 +105,7 @@ Test-Privacy $root
 Step "Mirror into $Clone"
 if (-not (Test-Path (Join-Path $Clone '.git'))) { Fail "$Clone is not a git clone (git clone https://github.com/$Repo.git $Clone)" }
 $excludeDirs = @('.git', 'Archive', '.artifacts', 'artifacts', 'dist', 'dist-installer', 'dist-portable', '.vs', '.idea', '.vscode',
-    'bin', 'obj', 'build', 'TestResults', 'coverage', 'diagnostics-out', 'AvaloniaUI', '__pycache__')
+    'bin', 'obj', 'build', 'TestResults', 'coverage', 'diagnostics-out', 'AvaloniaUI', '__pycache__', '.claude', '5.1 Screenshots')
 $excludeFiles = @('build-output.txt', 'installer-output.txt', '*.log', '*.zip', 'Glide-*.exe', 'Glide Setup.exe', 'Glide Setup.sha256',
     '*.user', '*.pdb', 'codecs.index.json')
 [string[]]$listOnly = if ($live) { @() } else { @('/L') }

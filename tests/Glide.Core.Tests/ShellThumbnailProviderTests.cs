@@ -380,6 +380,34 @@ public sealed class ShellThumbnailProviderTests : IDisposable
         return bitmap;
     }
 
+    /// <summary>
+    /// GitHub issue #6: Glide's own provider was registered for .pdf / .eps / .ai ... which it cannot decode. Driven exactly as the
+    /// thumbnail host drives it, a small multi-page PDF is declined (Explorer then shows its icon) and never hangs the caller.
+    /// </summary>
+    [Fact]
+    public void A_multi_page_pdf_is_declined_quickly_by_the_provider()
+    {
+        var provider = Provider.Require();
+        var path = Path.Combine(_directory, "multi-page.pdf");
+        File.WriteAllText(path, MinimalPdf(12), Encoding.ASCII);
+        var watch = Stopwatch.StartNew();
+        var rendered = provider.TryRender(path, 256);
+        var elapsed = watch.Elapsed;
+        Assert.Null(rendered);
+        Assert.True(elapsed < TimeSpan.FromSeconds(5), $"the provider took {elapsed.TotalMilliseconds:F0} ms on a PDF");
+    }
+
+    private static string MinimalPdf(int pages)
+    {
+        var sb = new StringBuilder("%PDF-1.4\n");
+        var kids = string.Join(" ", Enumerable.Range(0, pages).Select(i => $"{3 + i} 0 R"));
+        sb.Append("1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n");
+        sb.Append($"2 0 obj<</Type/Pages/Count {pages}/Kids[{kids}]>>endobj\n");
+        for (var i = 0; i < pages; i++) sb.Append($"{3 + i} 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>endobj\n");
+        sb.Append($"trailer<</Root 1 0 R/Size {3 + pages}>>\n%%EOF\n");
+        return sb.ToString();
+    }
+
     private string WriteBitmap(string name, int width, int height, ImageFormat format)
     {
         var path = Path.Combine(_directory, name);

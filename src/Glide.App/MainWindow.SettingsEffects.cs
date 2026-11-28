@@ -40,11 +40,12 @@ public partial class MainWindow
     private static readonly IReadOnlyDictionary<SettingEffectOwner, SettingEffectHandler> SettingEffectHandlers = new Dictionary<SettingEffectOwner, SettingEffectHandler>
     {
         // Rate limit, skip hint and end-of-folder are read per navigation; the sort order is applied by
-        // ApplyNavigationSortOrder (always called before routing, it re-sorts and refreshes counter and stats itself).
+        // ApplyNavigationSortOrder and ApplyNavigationTypeFilter (always called before routing; they re-sort / rebuild the folder list and refresh counter and stats themselves).
         [SettingEffectOwner.Navigation] = new(Ids(
             "navigation.rateLimitMs", "navigation.rateLimitInput", "navigation.rateLimitIndicator", "navigation.rateLimitIndicatorPosition",
             "navigation.rateLimitWindowed", "navigation.rateLimitFullscreen", "navigation.rateLimitSlideshow", "navigation.skipHint",
-            "navigation.endOfFolder", "navigation.sortOrder", "navigation.sortDescending"), ReadAtUse),
+            "navigation.endOfFolder", "navigation.sortOrder", "navigation.sortDescending",
+            "navigation.fileTypeFilterMode", "navigation.fileTypeFilterExtensions"), ReadAtUse),
         // Sibling-folder traversal options are read when a folder boundary is crossed.
         [SettingEffectOwner.FolderNavigation] = new(Ids(
             "navigation.hierarchicalFolders", "navigation.confirmHierarchicalBoundary", "navigation.hierarchicalPreviousEntry"), ReadAtUse),

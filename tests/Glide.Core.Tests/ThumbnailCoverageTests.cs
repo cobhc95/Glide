@@ -70,6 +70,9 @@ public sealed class ThumbnailCoverageTests : IDisposable
     private static IReadOnlyList<string> DecodableExtensions()
         => CodecCapabilityRegistry.All
             .Where(c => c.DecodeEnabled && c.Tier is CodecTier.NativeOs or CodecTier.BuiltIn)
+            // .pdf is decoded by the viewer (the PDF engine of Windows) but is never Glide's to thumbnail: Explorer's PDF thumbnails stay
+            // with the user's PDF handler (WindowsFileAssociationRegistration.NeverClaimed; pinned in PdfPageRendererTests).
+            .Where(c => !WindowsFileAssociationRegistration.NeverClaimed.Contains(c.Extension))
             .Select(c => c.Extension)
             .Concat(BundledCodecLibraries.BundledExtensions)
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -114,6 +117,7 @@ public sealed class ThumbnailCoverageTests : IDisposable
         foreach (var capability in CodecCapabilityRegistry.All.Where(c => c.Tier == CodecTier.BuiltIn && c.DecodeEnabled))
         {
             if (WindowsThumbnailRegistration.NativeProviderFormats.Contains(capability.Extension)) continue;
+            if (WindowsFileAssociationRegistration.NeverClaimed.Contains(capability.Extension)) continue; // .pdf: the viewer's, not the provider's
             Assert.Contains(capability.Extension, extensions);
         }
     }

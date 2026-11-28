@@ -89,6 +89,23 @@ internal static class ThumbnailExtendedDecode
     }
 
     /// <summary>
+    /// The first page of a PDF, drawn by the PDF engine of Windows at the tile width (never the page the viewer is showing): on its
+    /// own worker under the renderer's time limit, so a PDF that hangs costs one limit and is then remembered. Null for a damaged,
+    /// protected or oversize document (the tile keeps its file-type glyph).
+    /// </summary>
+    public static Bitmap? DecodePdf(string path, int width)
+    {
+        try
+        {
+            width = Math.Max(16, width);
+            // The box is as wide as the tile and tall enough for any page shape the tile would show.
+            var status = PdfPageRenderer.TryRenderPage(path, 0, width, width * 4, out var bitmap);
+            return status == PdfRenderStatus.Ok && bitmap is not null ? FitToWidth(bitmap, width) : null;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { return null; }
+    }
+
+    /// <summary>
     /// SVG / SVGZ rendered at the tile size: Direct2D for plain path-heavy documents, Svg.Skia for the rest
     /// (<see cref="SvgTileRenderer"/>).
     /// </summary>

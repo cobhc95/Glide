@@ -44,6 +44,8 @@ public static class SettingsPresetCatalog
         s.SearchShowRelatedResults = defaults.SearchShowRelatedResults;
         s.NavigationSortOrder = defaults.NavigationSortOrder;
         s.NavigationSortDescending = defaults.NavigationSortDescending;
+        s.NavigationFileTypeFilterMode = defaults.NavigationFileTypeFilterMode;
+        s.NavigationFileTypeFilterExtensions = defaults.NavigationFileTypeFilterExtensions;
         s.SelectionBufferEnabled = defaults.SelectionBufferEnabled;
         s.SelectionBufferWindowedPercent = defaults.SelectionBufferWindowedPercent;
         s.SelectionBufferMaximizedPercent = defaults.SelectionBufferMaximizedPercent;

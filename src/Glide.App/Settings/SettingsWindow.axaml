@@ -466,6 +466,23 @@
                 </Grid>
             </StackPanel>
           </controls:SettingsCard>
+            <controls:SettingsCard CardId="window-file-types" Title="File types" Subtitle="Which file types next / previous visits (allow or block list)" Icon="Navigate" IsExpanded="False">
+              <StackPanel Classes="settingsCardBody" Spacing="10">
+                <Grid ColumnDefinitions="260,250,*" Margin="6,0,0,0">
+                  <TextBlock Text="Which file types next / previous visits" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                  <ComboBox x:Name="NavigationFileTypeFilterModeCombo" Grid.Column="1" Width="240" SelectedIndex="0" ToolTip.Tip="Off: every supported picture. Only these types: an allow list. All except these types: a block list, for example to skip .pdf files.">
+                    <ComboBoxItem Content="Off"/>
+                    <ComboBoxItem Content="Only these types"/>
+                    <ComboBoxItem Content="All except these types"/>
+                  </ComboBox>
+                </Grid>
+                <Grid ColumnDefinitions="260,*" Margin="6,0,0,0">
+                  <TextBlock Text="File types for the filter" VerticalAlignment="Center"/>
+                  <TextBox x:Name="NavigationFileTypeFilterExtensionsBox" Grid.Column="1" MaxWidth="320" HorizontalAlignment="Stretch" Watermark=".pdf, .eps, .ai" ToolTip.Tip="Extensions separated by commas or spaces. Case does not matter and the dot is optional. An empty list turns the filter off."/>
+                </Grid>
+                <TextBlock Classes="phaseNote" Text="Arrow keys, the mouse wheel and folder-to-folder moves skip the types the filter hides. A file you open directly (double-click, command line or from the Explorer tab) still opens, and the Explorer tab always shows every file." TextWrapping="Wrap" Margin="6,-4,8,2"/>
+              </StackPanel>
+            </controls:SettingsCard>
             <controls:SettingsCard CardId="window-delete" Title="Deleting files" Subtitle="What Shift+Delete does in the image view" Icon="Close" IsExpanded="False">
               <StackPanel Classes="settingsCardBody" Spacing="10">
                 <CheckBox x:Name="DelayedPermanentDeleteCheck" Content="Delayed permanent delete (Shift+Delete with undo)" Margin="6,0,0,0"
@@ -498,6 +515,14 @@
                   </ComboBox>
                 </Grid>
                 <CheckBox x:Name="ExplorerShowHiddenFilesCheck" Content="Show hidden files in Explorer tab"/>
+                <CheckBox x:Name="ExplorerFolderPreviewsCheck" Content="Show picture previews on folders" ToolTip.Tip="On (default): in the thumbnail views, a folder that holds pictures shows some of them on its tile, like Windows File Explorer. A folder without pictures keeps the plain folder icon. folder.jpg or cover.jpg is used first."/>
+                <Grid x:Name="ExplorerFolderPreviewStyleRow" ColumnDefinitions="260,230,*" Margin="6,0,0,0">
+                  <TextBlock Text="Folder preview style" VerticalAlignment="Center"/>
+                  <ComboBox x:Name="ExplorerFolderPreviewStyleCombo" Grid.Column="1" Width="220" ToolTip.Tip="Folder with photos: a folder with one or two photos peeking out, like Windows 11. Picture grid: the first four pictures as a 2 x 2 mosaic.">
+                    <ComboBoxItem Content="Folder with photos"/>
+                    <ComboBoxItem Content="Picture grid (2 x 2)"/>
+                  </ComboBox>
+                </Grid>
                 <CheckBox x:Name="ExplorerClickToRenameCheck" Content="Click a selected item's name to rename it" ToolTip.Tip="On (default): click the name of the one selected item again, slowly (not a double-click), to rename it, as in Windows File Explorer. F2 and the Rename menu item always work."/>
                 <CheckBox x:Name="ExplorerKeepSelectionInViewCheck" Content="Keep selection in view when sorting" ToolTip.Tip="Off (default): changing the sort keeps the list where it was. On: the list scrolls to the selected item. Also in the Sort menu."/>
                 <CheckBox x:Name="AddressBarOverPicturesCheck" Content="Show address bar while viewing pictures" ToolTip.Tip="The Explorer tab's Back, Forward, Recent, Up, Refresh and address bar also show above pictures, with the picture's folder. Hidden in fullscreen and Overlay mode. Also on the row's right-click menu."/>

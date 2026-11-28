@@ -1,0 +1,315 @@
+// 5.2.2: PDF pages rendered by the PDF engine that ships with Windows 10 / 11 (Windows.Data.Pdf), drawn with Direct2D
+// (IPdfRendererNative::RenderPageToDeviceContext). Nothing is bundled: no PDFium, no MuPDF, no extra DLL. Everything the
+// engine needs is resolved at run time (combase, shcore, windows.data.pdf), so this file adds no import to Glide.Native.dll
+// and a PC without the engine only loses PDF pages (the managed caller then falls back to the Windows Shell preview).
+//
+// One call = one document open + one page: the caller hands over the whole file in memory (SHCreateMemStream copies it, so the
+// file on disk is never held open and stays deletable), the page count and the page size come back with every call, and a
+// destination size of 0 only reports them. The managed side runs the call on its own worker under a time limit
+// (PdfPageRenderer, ShellPreviewGuard), so a document that takes too long can never hold the UI.
+//
+// Rendering uses a software (WARP) Direct3D 11 device like GlideSvg.cpp: it needs no GPU and works in remote sessions. The
+// page is drawn on an opaque white background. Output: premultiplied BGRA, allocated with CoTaskMemAlloc (free it with
+// GlideFreeImageBuffer).
+#include <windows.h>
+#include <objbase.h>
+#include <roapi.h>
+#include <winstring.h>
+#include <shcore.h>
+#include <shlwapi.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <d2d1_3.h>
+#include <windows.foundation.h>
+#include <windows.storage.streams.h>
+#include <windows.data.pdf.h>
+#include <windows.data.pdf.interop.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+namespace
+{
+struct PdfDecodedImage
+{
+    std::uint32_t width;
+    std::uint32_t height;
+    std::uint32_t stride;
+    std::uint64_t bufferBytes;
+    void* data;
+};
+
+struct PdfPageInfo
+{
+    std::uint32_t pageCount;
+    float width;  // the page as displayed (rotation and crop box applied), in device-independent pixels (1/96 inch)
+    float height;
+};
+
+constexpr int kStatusFailed = 0;
+constexpr int kStatusOk = 1;
+constexpr int kStatusPasswordProtected = 2;
+constexpr int kStatusPageOutOfRange = 3;
+constexpr std::uint32_t kMaxSide = 8192;
+constexpr DWORD kLoadTimeoutMs = 8000;
+
+template <typename T>
+void SafeRelease(T*& pointer)
+{
+    if (pointer)
+    {
+        pointer->Release();
+        pointer = nullptr;
+    }
+}
+
+using RoGetActivationFactoryFn = HRESULT(WINAPI*)(HSTRING, REFIID, void**);
+using WindowsCreateStringReferenceFn = HRESULT(WINAPI*)(PCWSTR, UINT32, HSTRING_HEADER*, HSTRING*);
+using CreateRandomAccessStreamOverStreamFn = HRESULT(WINAPI*)(IStream*, BSOS_OPTIONS, REFIID, void**);
+
+struct Api
+{
+    RoGetActivationFactoryFn roGetActivationFactory = nullptr;
+    WindowsCreateStringReferenceFn createStringReference = nullptr;
+    CreateRandomAccessStreamOverStreamFn createStreamOverStream = nullptr;
+    PFN_PDF_CREATE_RENDERER createRenderer = nullptr;
+    bool ok = false;
+};
+
+// The three modules are system DLLs the process already uses or can always load; they are never freed.
+const Api& GetApi()
+{
+    static const Api api = []
+    {
+        Api a;
+        const HMODULE combase = LoadLibraryExW(L"combase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const HMODULE shcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const HMODULE pdf = LoadLibraryExW(L"windows.data.pdf.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!combase || !shcore || !pdf) return a;
+        a.roGetActivationFactory = reinterpret_cast<RoGetActivationFactoryFn>(GetProcAddress(combase, "RoGetActivationFactory"));
+        a.createStringReference = reinterpret_cast<WindowsCreateStringReferenceFn>(GetProcAddress(combase, "WindowsCreateStringReference"));
+        a.createStreamOverStream = reinterpret_cast<CreateRandomAccessStreamOverStreamFn>(GetProcAddress(shcore, "CreateRandomAccessStreamOverStream"));
+        a.createRenderer = reinterpret_cast<PFN_PDF_CREATE_RENDERER>(GetProcAddress(pdf, "PdfCreateRenderer"));
+        a.ok = a.roGetActivationFactory && a.createStringReference && a.createStreamOverStream && a.createRenderer;
+        return a;
+    }();
+    return api;
+}
+
+// Waits for a Windows Runtime async operation by polling its status (no message pump, no continuation on this thread).
+HRESULT WaitForOperation(IUnknown* operation, DWORD timeoutMs)
+{
+    ABI::Windows::Foundation::IAsyncInfo* info = nullptr;
+    HRESULT result = operation->QueryInterface(IID_PPV_ARGS(&info));
+    if (FAILED(result) || !info) return FAILED(result) ? result : E_NOINTERFACE;
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    for (int spin = 0;; ++spin)
+    {
+        ABI::Windows::Foundation::AsyncStatus status{};
+        result = info->get_Status(&status);
+        if (FAILED(result)) break;
+        if (status == ABI::Windows::Foundation::AsyncStatus::Completed) { result = S_OK; break; }
+        if (status == ABI::Windows::Foundation::AsyncStatus::Canceled) { result = E_ABORT; break; }
+        if (status == ABI::Windows::Foundation::AsyncStatus::Error)
+        {
+            HRESULT error = E_FAIL;
+            info->get_ErrorCode(&error);
+            result = FAILED(error) ? error : E_FAIL;
+            break;
+        }
+        if (GetTickCount64() > deadline)
+        {
+            info->Cancel();
+            result = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            break;
+        }
+        if (spin > 8) Sleep(1); // loading from memory takes a few milliseconds: spin briefly, then sleep
+        else SwitchToThread();
+    }
+    info->Release();
+    return result;
+}
+} // namespace
+
+extern "C" __declspec(dllexport) int __cdecl GlidePdfRenderPage(const std::uint8_t* data, std::uint32_t size, std::uint32_t pageIndex,
+                                                                std::uint32_t destWidth, std::uint32_t destHeight,
+                                                                PdfDecodedImage* image, PdfPageInfo* info)
+{
+    if (image) *image = {};
+    if (info) *info = {};
+    if (!image || !info || !data || size < 8) return kStatusFailed;
+    if (destWidth > kMaxSide || destHeight > kMaxSide) return kStatusFailed;
+    const Api& api = GetApi();
+    if (!api.ok) return kStatusFailed;
+
+    const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool uninitialize = SUCCEEDED(comResult); // RPC_E_CHANGED_MODE: the thread already has an apartment, use it as it is
+
+    IStream* memory = nullptr;
+    ABI::Windows::Storage::Streams::IRandomAccessStream* randomAccess = nullptr;
+    ABI::Windows::Data::Pdf::IPdfDocumentStatics* statics = nullptr;
+    ABI::Windows::Foundation::IAsyncOperation<ABI::Windows::Data::Pdf::PdfDocument*>* loading = nullptr;
+    ABI::Windows::Data::Pdf::IPdfDocument* document = nullptr;
+    ABI::Windows::Data::Pdf::IPdfPage* page = nullptr;
+    IPdfRendererNative* renderer = nullptr;
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* context = nullptr;
+    IDXGIDevice* dxgiDevice = nullptr;
+    ID2D1Factory1* factory = nullptr;
+    ID2D1Device* d2dDevice = nullptr;
+    ID2D1DeviceContext* deviceContext = nullptr;
+    ID3D11Texture2D* targetTexture = nullptr;
+    ID3D11Texture2D* stagingTexture = nullptr;
+    ID2D1Bitmap1* targetBitmap = nullptr;
+    std::uint8_t* pixels = nullptr;
+    int status = kStatusFailed;
+
+    try
+    {
+        memory = SHCreateMemStream(data, size);
+        if (!memory) goto cleanup;
+        if (FAILED(api.createStreamOverStream(memory, BSOS_DEFAULT, IID_PPV_ARGS(&randomAccess))) || !randomAccess) goto cleanup;
+
+        {
+            HSTRING_HEADER header{};
+            HSTRING className = nullptr;
+            constexpr wchar_t kClass[] = L"Windows.Data.Pdf.PdfDocument";
+            if (FAILED(api.createStringReference(kClass, static_cast<UINT32>(std::size(kClass) - 1), &header, &className))) goto cleanup;
+            if (FAILED(api.roGetActivationFactory(className, IID_PPV_ARGS(&statics))) || !statics) goto cleanup;
+        }
+
+        {
+            HRESULT loaded = statics->LoadFromStreamAsync(randomAccess, &loading);
+            if (SUCCEEDED(loaded) && loading) loaded = WaitForOperation(loading, kLoadTimeoutMs);
+            if (SUCCEEDED(loaded)) loaded = loading->GetResults(&document);
+            if (FAILED(loaded) || !document)
+            {
+                // A document that asks for a password is not damaged: say so, so the caller shows the right message.
+                if (loaded == HRESULT_FROM_WIN32(ERROR_WRONG_PASSWORD)) status = kStatusPasswordProtected;
+                goto cleanup;
+            }
+        }
+
+        {
+            UINT32 count = 0;
+            if (FAILED(document->get_PageCount(&count)) || count == 0) goto cleanup;
+            info->pageCount = count;
+            if (pageIndex >= count) { status = kStatusPageOutOfRange; goto cleanup; }
+        }
+        if (FAILED(document->GetPage(pageIndex, &page)) || !page) goto cleanup;
+        {
+            ABI::Windows::Foundation::Size pageSize{};
+            if (FAILED(page->get_Size(&pageSize)) || !(pageSize.Width > 0.0f) || !(pageSize.Height > 0.0f)) goto cleanup;
+            info->width = pageSize.Width;
+            info->height = pageSize.Height;
+        }
+        if (destWidth == 0 || destHeight == 0) { status = kStatusOk; goto cleanup; } // size and page count only
+
+        {
+            D3D_FEATURE_LEVEL level{};
+            const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1 };
+            if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 3,
+                                         D3D11_SDK_VERSION, &device, &level, &context)) || !device)
+                goto cleanup;
+        }
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgiDevice))) || !dxgiDevice) goto cleanup;
+        if (FAILED(api.createRenderer(dxgiDevice, &renderer)) || !renderer) goto cleanup;
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(&factory))) || !factory) goto cleanup;
+        if (FAILED(factory->CreateDevice(dxgiDevice, &d2dDevice)) || !d2dDevice) goto cleanup;
+        if (FAILED(d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &deviceContext)) || !deviceContext) goto cleanup;
+
+        {
+            D3D11_TEXTURE2D_DESC description{};
+            description.Width = destWidth;
+            description.Height = destHeight;
+            description.MipLevels = 1;
+            description.ArraySize = 1;
+            description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            description.SampleDesc.Count = 1;
+            description.Usage = D3D11_USAGE_DEFAULT;
+            description.BindFlags = D3D11_BIND_RENDER_TARGET;
+            if (FAILED(device->CreateTexture2D(&description, nullptr, &targetTexture)) || !targetTexture) goto cleanup;
+            description.Usage = D3D11_USAGE_STAGING;
+            description.BindFlags = 0;
+            description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(device->CreateTexture2D(&description, nullptr, &stagingTexture)) || !stagingTexture) goto cleanup;
+        }
+
+        {
+            IDXGISurface* surface = nullptr;
+            if (FAILED(targetTexture->QueryInterface(IID_PPV_ARGS(&surface))) || !surface) goto cleanup;
+            const D2D1_BITMAP_PROPERTIES1 properties = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            const HRESULT created = deviceContext->CreateBitmapFromDxgiSurface(surface, &properties, &targetBitmap);
+            surface->Release();
+            if (FAILED(created) || !targetBitmap) goto cleanup;
+        }
+
+        {
+            // The whole page (empty source rectangle) scaled to the destination, on opaque white.
+            PDF_RENDER_PARAMS parameters{};
+            parameters.SourceRect = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+            parameters.DestinationWidth = destWidth;
+            parameters.DestinationHeight = destHeight;
+            parameters.BackgroundColor = D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f);
+            parameters.IgnoreHighContrast = TRUE;
+            deviceContext->SetTarget(targetBitmap);
+            deviceContext->SetDpi(96.0f, 96.0f);
+            deviceContext->BeginDraw();
+            deviceContext->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            const HRESULT drawn = renderer->RenderPageToDeviceContext(page, deviceContext, &parameters);
+            const HRESULT ended = deviceContext->EndDraw();
+            deviceContext->SetTarget(nullptr);
+            if (FAILED(drawn) || FAILED(ended)) goto cleanup;
+        }
+
+        {
+            context->CopyResource(stagingTexture, targetTexture);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(context->Map(stagingTexture, 0, D3D11_MAP_READ, 0, &mapped))) goto cleanup;
+            const std::uint64_t bytes = static_cast<std::uint64_t>(destWidth) * destHeight * 4;
+            pixels = static_cast<std::uint8_t*>(CoTaskMemAlloc(static_cast<SIZE_T>(bytes)));
+            if (pixels)
+            {
+                for (std::uint32_t y = 0; y < destHeight; ++y)
+                    std::memcpy(pixels + static_cast<std::size_t>(y) * destWidth * 4,
+                                static_cast<const std::uint8_t*>(mapped.pData) + static_cast<std::size_t>(y) * mapped.RowPitch,
+                                static_cast<std::size_t>(destWidth) * 4);
+            }
+            context->Unmap(stagingTexture, 0);
+            if (!pixels) goto cleanup;
+            image->width = destWidth;
+            image->height = destHeight;
+            image->stride = destWidth * 4;
+            image->bufferBytes = bytes;
+            image->data = pixels;
+            pixels = nullptr;
+            status = kStatusOk;
+        }
+    }
+    catch (...) { status = kStatusFailed; }
+
+cleanup:
+    if (pixels) CoTaskMemFree(pixels);
+    SafeRelease(targetBitmap);
+    SafeRelease(stagingTexture);
+    SafeRelease(targetTexture);
+    SafeRelease(deviceContext);
+    SafeRelease(d2dDevice);
+    SafeRelease(factory);
+    SafeRelease(renderer);
+    SafeRelease(dxgiDevice);
+    SafeRelease(context);
+    SafeRelease(device);
+    SafeRelease(page);
+    SafeRelease(document);
+    SafeRelease(loading);
+    SafeRelease(statics);
+    SafeRelease(randomAccess);
+    SafeRelease(memory);
+    if (uninitialize) CoUninitialize();
+    if (status != kStatusOk) *image = {};
+    return status;
+}

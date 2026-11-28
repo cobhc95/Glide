@@ -416,6 +416,14 @@ internal static class WindowsFileAssociationRegistration
         IsGlideProgId(currentDefault);
 
     /// <summary>
+    /// Formats Glide decodes but never claims, whatever the mode: neither as the default app (file association) nor as the Explorer
+    /// thumbnail handler (<see cref="WindowsThumbnailRegistration.ResolveExtensions"/> derives its set from
+    /// <see cref="DefaultClaimCandidates"/>). .pdf (5.2.2, GitHub issue #6): Glide shows PDF pages with the PDF engine of Windows, but a
+    /// PDF belongs to the user's PDF reader, and Explorer's PDF thumbnails to the handler of that reader or of the browser.
+    /// </summary>
+    internal static readonly IReadOnlySet<string> NeverClaimed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".pdf" };
+
+    /// <summary>
     /// Formats Glide may become the default viewer for: those it can actually open on a clean PC (core and
     /// built-in decoders, the in-box WIC formats and the bundled codec library's suffixes). Merely recognised
     /// suffixes (.pdf, .dwg, .cdr, ...) and compound suffixes Windows cannot associate (.nii.gz) are never
@@ -426,6 +434,7 @@ internal static class WindowsFileAssociationRegistration
         var codec = new HashSet<string>(codecLibraryExtensions, StringComparer.OrdinalIgnoreCase);
         return ImageFormatRegistry.Extensions
             .Where(extension => extension.LastIndexOf('.') == 0)
+            .Where(extension => !NeverClaimed.Contains(extension))
             .Where(extension =>
             {
                 var capability = CodecCapabilityRegistry.Describe(extension);

@@ -1,0 +1,210 @@
+using System.Collections.Concurrent;
+using Avalonia.Media.Imaging;
+
+namespace Glide.Imaging;
+
+/// <summary>
+/// Runs the Windows Shell thumbnail / preview calls (EPS, AI and the other formats that only a registered Shell handler can
+/// draw, and PDF when the built-in renderer failed) under a hard time limit (5.2.2, GitHub issue #6 "App froze"). A defensive layer: the handler is somebody else's code
+/// (Acrobat, Edge, a codec pack, or Glide's own thumbnail provider) and may take arbitrarily long on one file.
+/// <para>
+/// What it guarantees: the wait is bounded by <see cref="Timeout"/> and by the cancellation token of the decode that asked (the
+/// viewer cancels it when the user moves on), so the foreground decode lane is never held for good; a worker that outlives either
+/// is abandoned (it cannot be aborted; it is a background thread and its late picture is disposed); a file that outlived
+/// <see cref="Timeout"/> is remembered for the session, so passing it again costs nothing; no more than
+/// <see cref="MaxAbandonedWorkers"/> abandoned workers are tolerated at once.
+/// </para>
+/// <para>
+/// What it does not establish: the call runs on a dedicated single-threaded-apartment worker, so a handler that needs an STA gets
+/// one that is not the UI thread and a pool thread is not parked inside it. This does not move a legacy COM class registered
+/// without a ThreadingModel: COM hosts those in the process's main STA (the UI thread) from any apartment. Whether the freeze in
+/// the issue came from such a handler is not proven. A defect found in Glide's own code and fixed with it: its Explorer thumbnail
+/// provider had been registered for suffixes it cannot decode, .pdf among them (see <c>WindowsThumbnailRegistration</c>).
+/// </para>
+/// <para>
+/// 5.2.2: the same worker, time limit, cancellation and failure memory also run the built-in PDF page renderer
+/// (<see cref="PdfPageRenderer"/>, on a multithreaded-apartment worker): a PDF that outlived the limit is remembered once, for the
+/// renderer and the Shell fallback alike, so the fallback never waits for a file the renderer already gave up on.
+/// </para>
+/// </summary>
+public static class ShellPreviewGuard
+{
+    /// <summary>How long one Shell call may take before it is given up on. Generous for a cold PDF, short enough to feel like "can't display".</summary>
+    public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>Remembered timed-out files before the memory starts over (one session never meets this many hanging files).</summary>
+    internal const int MaxRemembered = 4096;
+
+    /// <summary>Abandoned workers still stuck inside a handler: past this no new Shell call is started (each stuck call holds a thread).</summary>
+    internal const int MaxAbandonedWorkers = 4;
+
+    /// <summary>The time limit of one call. Tests shorten it.</summary>
+    public static TimeSpan Timeout { get; set; } = DefaultTimeout;
+
+    private static readonly ConcurrentDictionary<string, byte> TimedOut = new(StringComparer.Ordinal);
+    private static int _abandonedWorkers;
+
+    // The token of the decode running on this thread (set by the backend's async entry points, which hand the synchronous decode
+    // to a pool thread without a token parameter).
+    [ThreadStatic] private static CancellationToken t_ambient;
+
+    /// <summary>Files remembered as timed out (tests, diagnostics).</summary>
+    public static int RememberedCount => TimedOut.Count;
+
+    /// <summary>Workers abandoned and still running (tests, diagnostics).</summary>
+    public static int AbandonedWorkerCount => Volatile.Read(ref _abandonedWorkers);
+
+    /// <summary>True when a Shell call for this version of the file already outlived the time limit this session.</summary>
+    public static bool IsKnownTimedOut(string path) => TimedOut.ContainsKey(KeyOf(path));
+
+    /// <summary>Forgets the remembered files (tests; a future "retry" action).</summary>
+    public static void ResetForTests()
+    {
+        TimedOut.Clear();
+        Timeout = DefaultTimeout;
+    }
+
+    /// <summary>Makes <paramref name="token"/> the cancellation of the Shell calls made on this thread until the scope is disposed.</summary>
+    public static AmbientScope BeginAmbientCancellation(CancellationToken token)
+    {
+        var previous = t_ambient;
+        t_ambient = token;
+        return new AmbientScope(previous);
+    }
+
+    public readonly struct AmbientScope(CancellationToken previous) : IDisposable
+    {
+        public void Dispose() => t_ambient = previous;
+    }
+
+    /// <summary>
+    /// Runs <paramref name="work"/> on a fresh single-threaded-apartment worker and waits for it for at most <see cref="Timeout"/>.
+    /// Returns true with the picture, or false when the work produced nothing, the file is known to hang, there is no worker to
+    /// spare, or the limit passed. Throws <see cref="OperationCanceledException"/> when the ambient token is cancelled first.
+    /// </summary>
+    public static bool TryRun(string path, Func<Bitmap?> work, out Bitmap bitmap)
+    {
+        var ok = TryRun<Bitmap>(path, work, out var taken, ApartmentState.STA, "Glide shell preview", null);
+        bitmap = taken;
+        return ok;
+    }
+
+    /// <summary>
+    /// The general form behind <see cref="TryRun(string, Func{Bitmap?}, out Bitmap)"/>: any result type (a result that is
+    /// <see cref="IDisposable"/> and arrives after the caller gave up is disposed), the apartment of the worker, its name, and an
+    /// own time limit (<paramref name="timeout"/>; null = <see cref="Timeout"/>).
+    /// </summary>
+    internal static bool TryRun<T>(string path, Func<T?> work, out T result, ApartmentState apartment, string threadName, TimeSpan? timeout)
+        where T : class
+    {
+        result = null!;
+        var token = t_ambient;
+        token.ThrowIfCancellationRequested();
+        var key = KeyOf(path);
+        if (TimedOut.ContainsKey(key)) return false;
+        if (Volatile.Read(ref _abandonedWorkers) >= MaxAbandonedWorkers) return false;
+
+        var limit = timeout ?? Timeout;
+        var job = new Job<T>(work);
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var worker = new Thread(job.Run) { IsBackground = true, Name = threadName };
+        worker.SetApartmentState(apartment);
+        worker.Start();
+
+        var finished = token.CanBeCanceled
+            ? WaitHandle.WaitAny(new[] { job.Done.WaitHandle, token.WaitHandle }, limit) == 0
+            : job.Done.Wait(limit);
+        if (finished)
+        {
+            lock (job.Gate)
+            {
+                if (job.Result is null) return false;
+                result = job.Result;
+                job.Result = null;
+                return true;
+            }
+        }
+
+        if (token.IsCancellationRequested)
+        {
+            // The user moved on. The worker may still finish inside the limit (a slow file, not a hanging one): only a worker that
+            // is still inside the handler when the limit passes marks the file.
+            var remaining = limit - System.Diagnostics.Stopwatch.GetElapsedTime(started);
+            job.Abandon(key, rememberNow: remaining <= TimeSpan.Zero, remaining);
+            throw new OperationCanceledException(token);
+        }
+
+        job.Abandon(key, rememberNow: true, TimeSpan.Zero);
+        return false;
+    }
+
+    private static string KeyOf(string path)
+    {
+        // A changed or replaced file is a new key: a file that hung once is retried after it was edited.
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? $"{info.FullName}|{info.Length}|{info.LastWriteTimeUtc.Ticks}" : path;
+        }
+        catch { return path; }
+    }
+
+    private static void Remember(string key)
+    {
+        if (TimedOut.Count >= MaxRemembered) TimedOut.Clear();
+        TimedOut[key] = 0;
+    }
+
+    private sealed class Job<T>(Func<T?> work) where T : class
+    {
+        public readonly object Gate = new();
+        public readonly ManualResetEventSlim Done = new(false);
+        public T? Result;
+        private bool _completed;
+        private bool _abandoned;
+        private Timer? _lateWatchdog;
+
+        public void Run()
+        {
+            T? produced = null;
+            try { produced = work(); }
+            catch { produced = null; /* a handler that throws is "no preview" */ }
+            lock (Gate)
+            {
+                _completed = true;
+                _lateWatchdog?.Dispose();
+                if (_abandoned)
+                {
+                    // Nobody waits any more: the picture is released here and the worker slot is free again.
+                    Interlocked.Decrement(ref _abandonedWorkers);
+                    try { (produced as IDisposable)?.Dispose(); } catch { /* already gone */ }
+                    return;
+                }
+                Result = produced;
+            }
+            Done.Set();
+        }
+
+        /// <summary>The caller gives up. With <paramref name="rememberNow"/> the file is remembered as hanging at once, else after <paramref name="remaining"/> if still running.</summary>
+        public void Abandon(string key, bool rememberNow, TimeSpan remaining)
+        {
+            lock (Gate)
+            {
+                if (_completed)
+                {
+                    // Finished between the wait and here: nothing is stuck.
+                    try { (Result as IDisposable)?.Dispose(); } catch { /* already gone */ }
+                    Result = null;
+                    return;
+                }
+                _abandoned = true;
+                Interlocked.Increment(ref _abandonedWorkers);
+                if (rememberNow) { Remember(key); return; }
+                _lateWatchdog = new Timer(_ =>
+                {
+                    lock (Gate) { if (!_completed) Remember(key); }
+                }, null, remaining, System.Threading.Timeout.InfiniteTimeSpan);
+            }
+        }
+    }
+}

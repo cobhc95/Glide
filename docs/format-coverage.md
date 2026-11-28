@@ -8,6 +8,16 @@ crashing. This document records the routes and compares them with IrfanView's fo
 ## Decode chain (first match wins)
 
 1. **Built-in vector / raster decoders** (bundled, no optional codec):
+   - `PdfPageRenderer` — **PDF pages (5.2.2, GitHub issue #6)** through the PDF engine that ships with Windows 10 / 11
+     (`Windows.Data.Pdf`, drawn with Direct2D by `Glide.Native`; nothing is bundled, the installer grew by about 35 KB, 20,554,122 to 20,590,214 bytes).
+     Pages are drawn on a white background at 192 dpi (2 pixels per 1/96 inch, at most 6144 px on the long side): the first
+     view is a render that fits the window and the full size follows when the picture is zoomed in, like every other format.
+     Several pages: the frame keys `,` / `.`, Shift+Page Up / Shift+Page Down (`pdf.previousPage` / `pdf.nextPage`), the status-bar
+     frame buttons and the right-click menu turn pages, and a "Page 2 / 5" line sits under the picture counter. The Explorer tab
+     shows page 1 as the tile. Every render runs on its own worker under an 8 s limit that also ends when you move on
+     (`ShellPreviewGuard`); a PDF that hangs is remembered for the session. A password-protected PDF shows the normal "can't
+     display" state at once; a damaged one tries the Windows Shell preview (5 s limit) before giving up. Glide never becomes the
+     default app or the Explorer thumbnail handler of `.pdf` (`WindowsFileAssociationRegistration.NeverClaimed`).
    - `SvgDecoder` — SVG and gzip-compressed SVGZ, rasterised with `Svg.Skia` at the requested
      resolution (preview bounded; full capped to 4096 px longest side). Transparency preserved.
    - `BuiltInRasterDecoder` — compact managed decoders for legacy/simple raster formats:
@@ -32,8 +42,8 @@ crashing. This document records the routes and compares them with IrfanView's fo
    **WebP**, which Windows does not decode through WIC unless the optional *Webp Image Extensions*
    Store package is installed. The Explorer thumbnail provider uses a bundled decode-only **libwebp**
    for the same reason; see `docs/explorer-thumbnails.md`.
-4. **Windows Shell thumbnail/preview** (last resort, THUMBNAILONLY — never a generic icon): any
-   recognised suffix with a registered Windows thumbnail/preview handler (PDF, EPS/AI, Office, CAD,
+4. **Windows Shell thumbnail/preview** (last resort, THUMBNAILONLY — never a generic icon, 5 s limit): any
+   recognised suffix with a registered Windows thumbnail/preview handler (EPS/AI, Office, CAD, a PDF the built-in renderer could not draw,
    camera RAW, HEIC/AVIF without a WIC codec, etc.). Alpha may be flattened in this route.
 5. **Optional modular provider** (`ICodecProvider` ABI): external codecs dropped into `codecs/`.
 
@@ -61,13 +71,14 @@ crashes, hangs or fabricates pixels.
 | Cinema RAW | .r3d .ari .cinema | WIC RAW extension → Shell | ⚠️ optional codec | — |
 | Layered editors (other) | .afphoto .afdesign .afpub .clip .csp .psp .pspimage .pxr | provider / Shell | ⚠️ optional codec | — |
 | Medical (other) | .mha .mhd .nrrd .ndpi .svs .vms .vmu .scn .mrxs .bif .czi .lif .lsm .ome.tif .ome.tiff .vsi | provider | ⚠️ optional codec | — |
-| Documents / CAD | .pdf .eps .epsf .ai .cdr .cmx .cpt .dwg .dxf .skp .emf .wmf .emz .wmz | Shell (if handler installed) | ⚠️ optional codec | — |
+| **PDF** | **.pdf** | **Windows PDF engine (Windows.Data.Pdf) in `Glide.Native`; Shell preview if that fails** | ✅ built into Windows 10 / 11 (page by page; password-protected files are not shown) | — |
+| Documents / CAD | .eps .epsf .ai .cdr .cmx .cpt .dwg .dxf .skp .emf .wmf .emz .wmz | Shell (if handler installed) | ⚠️ optional codec | — |
 | GPU textures (other) | .basis .tex .vtf .wal .spr .dpx .cin | provider / Shell | ⚠️ optional codec | — |
 | Scientific / misc (other) | .ff .xyze .xwd .cut .mac .img .pic .pict .pct .pict2 .iff .lbm .ilbm .ras .sun | provider / Shell | ⚠️ optional codec | — |
 
-**Counts:** 196 recognised suffixes; **131 decode on a clean PC** (5.2.0 count) — the 10-suffix core fast path,
-**16 suffixes through the bundled codec module** (AVIF/HEIF/JPEG XL/JPEG 2000) and **86 bundled built-in suffixes** (SVG/SVGZ, 26 legacy raster + Photoshop, EXR,
-40 camera RAW, 4 layered-editor, 9 medical/scientific, 4 GPU texture). These are the
+**Counts:** 196 recognised suffixes; **132 decode on a clean PC** (131 in 5.2.0, plus PDF in 5.2.2) — the 10-suffix core fast path,
+**16 suffixes through the bundled codec module** (AVIF/HEIF/JPEG XL/JPEG 2000) and **87 bundled built-in suffixes** (SVG/SVGZ, 26 legacy raster + Photoshop, EXR,
+40 camera RAW, 4 layered-editor, 9 medical/scientific, 4 GPU texture, PDF through the Windows engine). These are the
 `DecodeEnabled` rows of `CodecCapabilityRegistry`; WIC aliases such as .jfif/.dib/.dds/.jxr also open
 on a clean PC but are reported as on-demand rather than pre-verified.
 
@@ -210,7 +221,8 @@ installed Windows codecs (¹). Glide's routes map as follows.
 | CRW/CR2/CR3, DNG, NEF, ORF, RAF, MRW, DCR, PEF, SRF, RW2, NRW, ARW, X3F | PlugIn | ✅ built-in embedded preview (full RAW develop needs the WIC RAW extension) |
 | PSD, PDN, XCF, CPT | PlugIn / built-in | ✅ PSD/PDN/XCF built-in; CPT → Shell |
 | DCM/ACR/IMA, NII, MrSID, ECW, WSQ | PlugIn | ✅ DCM/IMA/NII built-in; others ⚠️ optional codec |
-| EPS/PS/PDF/AI, DJVU | PlugIn / Ghostscript | ⚠️ Shell/provider |
+| PDF | PlugIn / Ghostscript | ✅ built into Windows 10 / 11 (5.2.2, page by page) |
+| EPS/PS/AI, DJVU | PlugIn / Ghostscript | ⚠️ Shell/provider |
 | ANI, MNG/JNG, FLI/FLC, FPX, JLS, QTIF, Mac PICT, SWF/FLV | PlugIn / QuickTime | ⚠️ optional codec |
 | AIF, AU/SND, AVI/WMV, MP3, MPG, MOV/MP4, MIDI, OGG, WAV, RA | media (installed codecs) | out of scope — Glide is an image viewer, not a media player |
 | TTF fonts, TXT | built-in | out of scope |
@@ -220,9 +232,9 @@ HDR, WBMP, XBM, XPM, SGI), the SVG vector route, OpenEXR, camera-RAW previews, D
 OpenRaster/Krita/XCF and KTX/KTX2/PVR/ASTC GPU textures need no plug-in.
 
 **Where IrfanView is still broader:** its bundled/optional plug-ins cover HEIC/AVIF/JXL, JPEG 2000,
-full camera-RAW development, MrSID/ECW, DjVu, PostScript/PDF and several animation formats. Reaching full
+full camera-RAW development, MrSID/ECW, DjVu, PostScript and several animation formats. Reaching full
 parity would mean shipping large third-party codec libraries (libheif, libjxl, LibRaw, OpenJPEG,
-Ghostscript/PDFium, OpenEXR, …) and is tracked as an optional-codec roadmap rather than part of the
+Ghostscript, OpenEXR, …) and is tracked as an optional-codec roadmap rather than part of the
 compact installer.
 
 ## Optional codec roadmap
@@ -231,7 +243,7 @@ compact installer.
    `ICodecProvider` ABI so a clean PC gets them without the Store extensions.
 2. Camera RAW — full sensor development (LibRaw provider); the embedded preview is already built in.
 3. JPEG 2000 — OpenJPEG provider. (EXR is built in.)
-4. PDF/EPS — PDFium / Ghostscript route.
+4. EPS — Ghostscript route. (PDF is done: the PDF engine of Windows, 5.2.2.)
 5. KTX2 Zstandard / Basis Universal transcoding, EXR DWAA/DWAB and multi-part, DICOM JPEG-LS/JPEG 2000.
 
 Each provider implements `ICodecProvider` and registers through `CodecProviderRuntime`; the core

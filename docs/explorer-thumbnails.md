@@ -264,7 +264,7 @@ new Glide format is thumbnail-capable with no provider change. Modes:
 |---|---|
 | Recommended | Glide owns the formats it decodes natively, fills gaps where no handler exists, and takes codec-library formats (HEIC/AVIF/JXL/JPEG 2000/RAW/EXR/...) over from Windows' codec-dependent Photo Thumbnail Provider `{C7657C4A-…}` — never from a third-party handler, and only when the library is installed |
 | Glide for unsupported formats only | only extensions with no other registered thumbnail handler |
-| Glide for all supported formats (default since 5.2.0) | every supported extension, overriding existing handlers. Existing users still on the old defaults (Recommended + Balanced) are moved to Glide for all supported formats + Fast once at startup (`ThumbnailSettingsStore.EnsureMigrationApplied`, keyed on `DefaultsRevision` in thumbnail.settings.json) |
+| Glide for all supported formats (default since 5.2.0) | every supported extension Glide's provider can decode (never a recognised-only suffix such as .pdf, .eps, .ai, .dwg, .cdr: the set is `DefaultClaimCandidates`, as for the default-viewer claim), overriding existing handlers; the installer and the first start of 5.2.2 release the claims earlier versions made on the other suffixes (`ReleaseUndecodableClaims`). Existing users still on the old defaults (Recommended + Balanced) are moved to Glide for all supported formats + Fast once at startup (`ThumbnailSettingsStore.EnsureMigrationApplied`, keyed on `DefaultsRevision` in thumbnail.settings.json) |
 | Custom | keeps the saved selection, else the formats currently routed to Glide, else Recommended |
 
 Extension→handler detection reads `Software\Classes\<ext>\ShellEx\{E357FCCD-…}`.

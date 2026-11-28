@@ -191,6 +191,10 @@ public partial class MainWindow
         FolderCounterText.FontSize = size;
         FolderCounterText.FontWeight = weight;
         FolderCounterText.Opacity = CornerCounterText.Opacity * 0.7;
+        PdfPageText.Foreground = CornerCounterText.Foreground;   // 5.2.2: "Page 2 / 5" of a PDF looks like the folder position line
+        PdfPageText.FontSize = size;
+        PdfPageText.FontWeight = weight;
+        PdfPageText.Opacity = CornerCounterText.Opacity * 0.85;
         ApplyTextOverlayBorder(style.Border);
         if (!PlaceTextOverlay())
         {
@@ -237,6 +241,8 @@ public partial class MainWindow
         CornerCounterShadowText.TextAlignment = text;
         FolderCounterText.TextAlignment = text;
         FolderCounterText.HorizontalAlignment = line;
+        PdfPageText.TextAlignment = text;
+        PdfPageText.HorizontalAlignment = line;
     }
 
     private static string BarAutomaticAlignment(string placement) => placement switch
