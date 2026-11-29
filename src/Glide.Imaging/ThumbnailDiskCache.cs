@@ -206,6 +206,29 @@ public sealed class ThumbnailDiskCache
         }
     }
 
+    /// <summary>True when an entry for this stamp exists with a matching header and size. Reads the header only; deletes nothing.</summary>
+    public bool HasEntry(in Stamp stamp)
+    {
+        if (!stamp.IsValid) return false;
+        try
+        {
+            using var stream = new FileStream(FilePath(stamp), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan);
+            Span<byte> header = stackalloc byte[HeaderSize];
+            if (stream.Read(header) != HeaderSize) return false;
+            if (BinaryPrimitives.ReadUInt32LittleEndian(header) != Magic || BinaryPrimitives.ReadUInt16LittleEndian(header[4..]) != 1) return false;
+            var width = BinaryPrimitives.ReadInt32LittleEndian(header[8..]);
+            var height = BinaryPrimitives.ReadInt32LittleEndian(header[12..]);
+            var payload = BinaryPrimitives.ReadInt32LittleEndian(header[20..]);
+            return width > 0 && height > 0 && width <= MaxSide && height <= MaxSide
+                && BinaryPrimitives.ReadInt32LittleEndian(header[16..]) == stamp.Width
+                && BinaryPrimitives.ReadInt64LittleEndian(header[24..]) == stamp.Length
+                && BinaryPrimitives.ReadInt64LittleEndian(header[32..]) == stamp.Ticks
+                && header.Slice(40, 16).SequenceEqual(stamp.FullPathHash)
+                && stream.Length == HeaderSize + payload;
+        }
+        catch { return false; }
+    }
+
     private CachedThumbnail? Miss(string damagedPath)
     {
         Interlocked.Increment(ref _missesForTests);

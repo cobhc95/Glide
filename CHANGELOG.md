@@ -6,6 +6,28 @@ hyphenated follow-up corrections (for example `4.2.0-1`).
 
 ## [Unreleased]
 
+## [5.2.3] - 2026-11-29
+
+### Added
+- Settings > Diagnostics > Memory report shows how much memory Glide uses and where: the process, the .NET heap, each picture cache, the image tabs, the Explorer thumbnails, the graphics cache and the part that is not accounted for. It can be copied.
+- Settings > Window & navigation: "Holding a key browses after" (Automatic, or 200-500 ms) and "Start slower, then speed up when holding". Settings > Performance: "Give memory back when idle". All three can be bound to a hotkey.
+
+### Changed
+- Much lower memory use with the same instant next/previous (RAM audit `docs/audits/ram-audit-5.2.3.md`). On a 4K screen with the default Maximum quality profile, browsing large photos needed up to about 1.8 GB; it now needs well under half of that, and an idle Glide gives most of it back.
+  - Glide prepares more pictures ahead of you than behind you: up to 10 in the direction you are browsing and 2-4 behind, instead of 15 on each side. Decoding is about ten times faster than holding an arrow key, so you never catch up with it. The nearest 3 pictures each way are kept at screen size; farther ones at half size, and they are brought up to screen size before you reach them.
+  - On local drives the file data cache keeps at most 8 files and 192 MB, because Windows already caches those files; network and removable drives keep the full setting. Sibling folders prepare 2 pictures each instead of 7 on local drives.
+  - The caches now fit the PC: the prepared pictures use at most 12% of the RAM and the file data at most 3%, so an 8 or 16 GB PC is no longer asked for 2 GB. When Windows runs low on memory Glide halves both, keeps only the 2 nearest pictures each way and frees the rest at once.
+  - New setting "Give memory back when idle" (Settings > Performance, on by default): after a minute without input, or 30 s in the background, Glide keeps the picture on screen and its 2 nearest neighbours and frees the rest, including the Explorer thumbnails held in memory and unused graphics memory. Browsing on rebuilds the cache. Minimising now frees the Explorer thumbnails and graphics memory too.
+  - Image tabs you leave share one 120 MB budget; a tab left zoomed in is kept at screen size when the budget is full and loads full detail again when you return to it.
+  - Explorer tab: the thumbnail memory cache is 96 MB instead of 256 MB when the thumbnail disk cache is on, preparing a whole folder no longer copies thumbnails that are already on disk into memory, and the file read-ahead uses 96 MB instead of 192 MB.
+  - The graphics card cache follows the picture on screen (128 MB for a 4K picture, up to 512 MB for 100 MP and larger) instead of always 512 MB.
+  - Lower peaks: at most 2 full-size pictures are prepared at the same time, animated GIFs are read from the file instead of being copied into memory first, copying a picture to the clipboard no longer makes a second full copy, and saving, exporting or printing an image too large for the free memory shows an error instead of exhausting it.
+- One press of an arrow key no longer skips a picture on laptop keyboards. Holding Left / Right used to start browsing on its own after 180 ms, shorter than an ordinary press on many laptop keyboards, so a press showed two pictures. Glide now learns how long your taps last on this keyboard and starts held browsing a little after that (300 ms until it has seen a few taps, then 220-450 ms; a press that still slips one picture raises it). Held browsing then starts at about 4 pictures a second and reaches full speed within a second. New settings in Settings > Window & navigation: "Holding a key browses after" (Automatic, or 200-500 ms) and "Start slower, then speed up when holding". Taps are not slowed: "Navigation minimum interval" no longer needs raising for laptop keyboards and can stay at 100-120 ms.
+
+### Fixed
+- PDF pages: the two frame buttons of the status bar stay the page controls ("Previous PDF page (2/5)"), together with `,` / `.` and Shift+Page Up / Page Down. The separate page bar announced in the 5.2.2 known issues was dropped on review: the frame buttons already do the job.
+- A picture could stay in memory until Glide closed (up to about 120 MB each time) when the screen did not confirm the new picture within 2 seconds, or when a newer click cancelled it.
+
 ## [5.2.2] - 2026-11-28
 
 ### Added

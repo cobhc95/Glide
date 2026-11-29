@@ -945,6 +945,7 @@ public sealed class ImageViewport : Control
 
             using (context.PushTransform(BuildImageToViewMatrix(bitmapPixelSize, _lastImageDest)))
                 context.DrawImage(bitmap, source, source);
+            Glide.App.Services.GpuResourceBudget.Append(context, this, Bounds, (int)bitmapPixelSize.Width, (int)bitmapPixelSize.Height);
 
             if (frame.RequestId != 0) PresentationDrawRecorded?.Invoke(frame.RequestId);
         }

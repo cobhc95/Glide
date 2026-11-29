@@ -99,6 +99,8 @@ internal sealed class ThumbnailPrepared : IDisposable
     /// <summary>A thumbnail that needs no decode (disk cache or Windows thumbnail cache). The consumer owns it.</summary>
     public Bitmap? Ready { get; set; }
     public ThumbnailSource Source { get; set; }
+    /// <summary>A look-ahead found the tile in the disk cache and did not load it: nothing to decode or keep.</summary>
+    public bool SkippedDiskHit { get; set; }
     /// <summary>The disk-cache identity taken before the read, so the decoded picture is stored under the version that was read.</summary>
     public ThumbnailDiskCache.Stamp Stamp { get; set; }
     public byte[]? Buffer => _buffer;
@@ -114,7 +116,7 @@ internal sealed class ThumbnailPrepared : IDisposable
     public void Dispose()
     {
         var buffer = Interlocked.Exchange(ref _buffer, null);
-        if (buffer is not null) ArrayPool<byte>.Shared.Return(buffer);
+        if (buffer is not null) ThumbnailPipeline.BytePool.Return(buffer);
         _length = 0;
         // Ready is handed on, never disposed here (the scheduler disposes a picture nobody wanted).
     }
@@ -131,6 +133,9 @@ internal interface IThumbnailPipeline
 
     /// <summary>The I/O stage: caches first (no source read), otherwise open and read the file as planned.</summary>
     ThumbnailPrepared Prepare(in ThumbnailRequest request, ThumbnailIoPlan plan, ThumbnailTiming timing);
+
+    /// <summary>True when the persistent disk cache already holds this tile (used to skip look-ahead work). Default: unknown = false.</summary>
+    bool IsDiskCached(in ThumbnailRequest request) => false;
 
     /// <summary>The decode stage. Null = the file cannot be decoded (the tile keeps its glyph).</summary>
     Bitmap? Decode(in ThumbnailRequest request, ThumbnailPrepared prepared, ThumbnailTiming timing);
@@ -182,6 +187,16 @@ internal sealed class ThumbnailPipeline : IThumbnailPipeline
     public Func<string, int, Bitmap?>? WindowsCacheProbe { get; init; }
 
     public bool HasIoStage => true;
+
+    /// <summary>
+    /// Read-ahead buffers come from this private pool, not <c>ArrayPool.Shared</c> (which keeps big buffers until a gen2 trim):
+    /// up to 16 MB per array, 4 kept per size class, so at most about 4 x (16 + 8 + 4 + ...) MB = ~128 MB is ever retained
+    /// (a configurable pool never trims, so the bound must be small). A file above 16 MB gets a plain array the GC frees.
+    /// Every rent here is returned here (<see cref="ThumbnailPrepared.Dispose"/>, <see cref="ReadWhole"/>).
+    /// </summary>
+    internal static readonly ArrayPool<byte> BytePool = ArrayPool<byte>.Create(16 * 1024 * 1024, 4);
+
+    public bool IsDiskCached(in ThumbnailRequest request) => ThumbnailDecode.HasDiskCacheEntry(request.Path, Math.Max(16, request.Width));
 
     public ThumbnailIoPlan PlanIo(in ThumbnailRequest request)
     {
@@ -250,7 +265,7 @@ internal sealed class ThumbnailPipeline : IThumbnailPipeline
         timing.OpenMs = ThumbnailTiming.Ms(started, opened);
         var length = RandomAccess.GetLength(handle);
         if (length <= 0 || length > MaxBytesFileLength || length > Math.Max(expectedLength, 0) * 2 + 1024 * 1024) return; // not the file the listing described
-        var buffer = ArrayPool<byte>.Shared.Rent((int)length);
+        var buffer = BytePool.Rent((int)length);
         try
         {
             long offset = 0;
@@ -269,7 +284,7 @@ internal sealed class ThumbnailPipeline : IThumbnailPipeline
         }
         finally
         {
-            if (buffer is not null) ArrayPool<byte>.Shared.Return(buffer);
+            if (buffer is not null) BytePool.Return(buffer);
         }
     }
 

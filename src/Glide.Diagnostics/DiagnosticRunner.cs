@@ -185,8 +185,8 @@ public static class DiagnosticRunner
         var plan = ImageLoadCoordinator.BuildNeighbourPlan(new[] { "0", "1", "2", "3", "4" }, 2, 1, 2);
         var deepPaths = Enumerable.Range(0, 80).Select(x => x.ToString(System.Globalization.CultureInfo.InvariantCulture)).ToArray();
         var deepPlan = ImageLoadCoordinator.BuildNeighbourPlan(deepPaths, 40, 1, 99);
-        checks.Add(Check("prefetch_depth_clamped_to_30", deepPlan.Count == 60,
-            $"Neighbour prefetch accepts the user range through 30 per direction and clamps larger direct requests; plan count={deepPlan.Count}."));
+        checks.Add(Check("prefetch_depth_clamped_to_30", deepPlan.Count == 14,
+            $"Neighbour prefetch accepts the user range through 30 and clamps larger direct requests; the direction-weighted window is 10 ahead + 4 behind; plan count={deepPlan.Count}."));
         checks.Add(Check("direction_aware_prefetch_plan", plan.SequenceEqual(new[] { "3", "1", "4", "0" }),
             "Nearest-first neighbour plan prefers established forward browse direction while retaining bounded reverse coverage."));
         checks.Add(Check("codec_backend_boundary", typeof(IImageDecoderBackend).IsInterface,

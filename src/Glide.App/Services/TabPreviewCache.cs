@@ -37,6 +37,10 @@ internal sealed class TabPreviewCache : IDisposable
     private bool _disposed;
     private long _bytes;
 
+    /// <summary>Memory report (UI thread).</summary>
+    internal long CurrentBytes => _bytes;
+    internal int Count => _entries.Count;
+
     private static long BytesOf(Bitmap bitmap) => (long)bitmap.PixelSize.Width * bitmap.PixelSize.Height * 4;
 
     private static string Key(string path, int width, int height) => $"{width}x{height}|{path}";

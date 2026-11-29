@@ -54,6 +54,15 @@ internal static class ThumbnailDecode
         return stamp.IsValid ? TryLoadFromCache(cache, stamp) : null;
     }
 
+    /// <summary>True when the disk cache holds a valid entry for this file version and width (header check only, no pixels read).</summary>
+    internal static bool HasDiskCacheEntry(string path, int width)
+    {
+        var cache = ThumbnailDiskCache.Current;
+        if (cache is null) return false;
+        var stamp = cache.StampFor(path, width);
+        return stamp.IsValid && cache.HasEntry(stamp);
+    }
+
     /// <summary>
     /// 5.2.0, the decode lane's half of the pipeline: the same result as <see cref="DecodeToWidth"/> for a file the I/O stage already
     /// handled (disk cache missed). When the I/O stage read the file (JPEG, PNG and the other Skia formats) the bytes are decoded from

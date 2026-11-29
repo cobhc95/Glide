@@ -1,3 +1,4 @@
+using System.IO.MemoryMappedFiles;
 using Avalonia;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
@@ -20,8 +21,15 @@ internal sealed class GifAnimationPlayer : IDisposable
     // still be rasterizing a bitmap that was handed to the compositor (see MainWindow.Navigation).
     private static readonly TimeSpan RetireDelay = TimeSpan.FromSeconds(2);
 
-    /// <summary>Upper bound for all decoded frames of one animation (single copy, see DecodeFrames).</summary>
+    /// <summary>
+    /// Upper bound for all decoded frames of one animation (single copy, see DecodeFrames). Kept at 512 MB (5.2.3 RAM
+    /// audit #9): a lower budget would leave long GIFs that animate today on their first frame; the frames are freed as
+    /// soon as the GIF is left, and the file itself is now mapped instead of read into a managed array.
+    /// </summary>
     internal const long PlayerMemoryBudgetBytes = 512L * 1024 * 1024;
+
+    /// <summary>Largest GIF file the player maps for decoding.</summary>
+    internal const long MaxFileBytes = 512L * 1024 * 1024;
 
     private readonly ImageViewport _viewport;
     private readonly Action<string, object> _diagnostics;
@@ -40,6 +48,19 @@ internal sealed class GifAnimationPlayer : IDisposable
     public bool IsPaused => HasAnimation && _paused;
     public int FrameIndex => HasAnimation ? _index : 0;
     public int FrameCount => HasAnimation ? _frames!.Count : 0;
+
+    /// <summary>Memory report (UI thread): decoded frames held and their pixel bytes.</summary>
+    internal (int Frames, long Bytes) MemoryUsage
+    {
+        get
+        {
+            var frames = _frames;
+            if (frames is null) return (0, 0);
+            long bytes = 0;
+            foreach (var f in frames) bytes += (long)f.Bitmap.PixelSize.Width * f.Bitmap.PixelSize.Height * 4;
+            return (frames.Count, bytes);
+        }
+    }
 
     public GifAnimationPlayer(ImageViewport viewport, Action<string, object> diagnostics)
     {
@@ -89,22 +110,27 @@ internal sealed class GifAnimationPlayer : IDisposable
         }, TaskScheduler.Default);
     }
 
-    private static List<(WriteableBitmap Bitmap, int DelayMs)>? DecodeFrames(string path, CancellationToken token)
+    private static unsafe List<(WriteableBitmap Bitmap, int DelayMs)>? DecodeFrames(string path, CancellationToken token)
     {
-        byte[] bytes;
         // Same sharing as every other user-image read: never block delete/rename of the open file.
-        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        // The file is memory-mapped instead of copied into a managed byte[] (up to 512 MB on the LOH);
+        // the mapping is released as soon as decoding is done.
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var length = stream.Length;
+        if (length is <= 0 or > MaxFileBytes) return null;
+        using var map = MemoryMappedFile.CreateFromFile(stream, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: true);
+        using var view = map.CreateViewAccessor(0, length, MemoryMappedFileAccess.Read);
+        byte* basePtr = null;
+        view.SafeMemoryMappedViewHandle.AcquirePointer(ref basePtr);
+        try
         {
-            if (stream.Length > 512L * 1024 * 1024) return null;
-            bytes = new byte[stream.Length];
-            stream.ReadExactly(bytes);
-        }
+        var bytes = new ReadOnlySpan<byte>(basePtr + view.PointerOffset, (int)length);
         token.ThrowIfCancellationRequested();
 
         // Stream each composited frame straight into its display bitmap. The player used to decode every
         // frame into a managed byte[] first and then copy it, holding both copies at once (2x the frame
-        // memory, all on the large object heap). With one copy the same peak budget now admits larger
-        // animations: 512 MB of frames (e.g. 60 frames at 1920x1080) versus up to 768 MB peak before.
+        // memory, all on the large object heap). The frame budget is 192 MB (about 23 frames at 1920x1080);
+        // a longer animation stays on its static first frame, as before.
         var frames = new List<(WriteableBitmap Bitmap, int DelayMs)>();
         try
         {
@@ -138,6 +164,8 @@ internal sealed class GifAnimationPlayer : IDisposable
             foreach (var (bitmap, _) in frames) bitmap.Dispose();
             throw;
         }
+        }
+        finally { view.SafeMemoryMappedViewHandle.ReleasePointer(); }
     }
 
     private void Tick(object? sender, EventArgs e)

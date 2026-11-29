@@ -856,7 +856,10 @@ public partial class MainWindow
         catch { /* unknown: no memory clamp */ }
         var lanes = Glide.Core.Settings.ThumbnailLanesSetting.Resolve(_settings.ThumbnailLanes, profile.Tier == GlideHardwareTier.HighEnd, profile.LogicalProcessors, available);
         _browserThumbnails.SetLanes(lanes, Glide.Core.Settings.ThumbnailLanesSetting.IoLanesFor(lanes));
-        var memoryBytes = (_settings.ThumbnailPrepareFolder ? 256L : 64L) * 1024 * 1024;
+        long totalMemory = 0;
+        try { totalMemory = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes; }
+        catch { /* unknown: no cap */ }
+        var memoryBytes = ThumbnailMemoryCache.SizeFor(_settings.ThumbnailPrepareFolder, _settings.ExplorerThumbnailCache, totalMemory);
         if (_browserThumbnails.MemoryCache is { } cache) cache.SetMaxBytes(memoryBytes);
         else _browserThumbnails.MemoryCache = new ThumbnailMemoryCache(memoryBytes);
     }

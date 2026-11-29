@@ -34,6 +34,34 @@ public partial class SettingsWindow
         await dialog.ShowDialog(this);
     }
 
+    private async void MemoryReportClicked(object? sender, RoutedEventArgs e)
+    {
+        var text = Owner is MainWindow main ? main.BuildMemoryReport() : "Memory report is available while the main window is open.";
+        var box = new TextBox
+        {
+            Text = text,
+            IsReadOnly = true,
+            AcceptsReturn = true,
+            TextWrapping = Avalonia.Media.TextWrapping.NoWrap,
+            FontFamily = new Avalonia.Media.FontFamily("Consolas, Cascadia Mono, monospace"),
+            FontSize = 12,
+            Margin = new Thickness(0, 0, 0, 10)
+        };
+        var copy = new Button { Content = "Copy", Classes = { "secondaryAction" }, MinWidth = 100, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Left };
+        copy.Click += async (_, _) =>
+        {
+            var clipboard = GetTopLevel(this)?.Clipboard;
+            if (clipboard is not null) await clipboard.SetTextAsync(text);
+        };
+        var panel = new DockPanel { Margin = new Thickness(18) };
+        DockPanel.SetDock(copy, Avalonia.Controls.Dock.Bottom);
+        panel.Children.Add(copy);
+        panel.Children.Add(box);
+        var dialog = new Window { Width = 760, Height = 640, Title = "Glide Memory Report", Icon = Icon, Content = panel };
+        PopupPlacementStore.Track(dialog, "memory-report");
+        await dialog.ShowDialog(this);
+    }
+
     public async Task<string> ExportDiagnosticsAsync(string? targetDir = null, MainWindow? explicitOwner = null)
     {
         ExportDiagnosticsButton.IsEnabled = false;

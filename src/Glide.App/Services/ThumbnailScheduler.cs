@@ -140,7 +140,7 @@ internal sealed class ThumbnailScheduler
 
     /// <summary>A two-stage scheduler: <paramref name="ioLanes"/> I/O lanes in front of <paramref name="lanes"/> decode lanes.</summary>
     public ThumbnailScheduler(int lanes, IThumbnailPipeline pipeline, int ioLanes, TimeSpan? timeout = null, TimeSpan? ioTimeout = null,
-        long maxBufferedBytes = 192L * 1024 * 1024)
+        long maxBufferedBytes = 96L * 1024 * 1024)
     {
         _lanes = Math.Clamp(lanes, 1, MaxDecodeLanes);
         _ioLanes = Math.Clamp(ioLanes, 1, MaxIoLanes);
@@ -458,6 +458,8 @@ internal sealed class ThumbnailScheduler
                     watchdog = new Timer(_ => IoTimedOut(job), null, IoTimeout, System.Threading.Timeout.InfiniteTimeSpan);
                 if (MemoryCache?.TryCreate(ThumbnailMemoryCache.KeyFor(job.Request)) is { } remembered)
                     prepared = new ThumbnailPrepared { Ready = remembered, Source = ThumbnailSource.Memory };
+                else if (TryClaimPrefetchDiskHit(job))
+                    prepared = new ThumbnailPrepared { Source = ThumbnailSource.DiskCache, SkippedDiskHit = true };
                 else
                     try { prepared = _pipeline.Prepare(job.Request, job.Plan, timing); }
                 catch { prepared = new ThumbnailPrepared(); } // the decode lane opens the path itself and reports the real failure
@@ -488,6 +490,24 @@ internal sealed class ThumbnailScheduler
         EmitBurstIfIdle();
     }
 
+    /// <summary>
+    /// Whole-folder preparation (Prefetch priority, nobody joined it) for a tile the disk cache already holds: nothing to do, the disk
+    /// cache is what makes the later on-screen load fast. Unregisters the job so a request arriving now makes its own.
+    /// </summary>
+    private bool TryClaimPrefetchDiskHit(Job job)
+    {
+        if (job.Priority != ThumbnailPriority.Prefetch) return false;
+        var cached = false;
+        try { cached = _pipeline.IsDiskCached(job.Request); } catch { /* unknown: prepare normally */ }
+        if (!cached) return false;
+        lock (_gate)
+        {
+            if (job.Priority != ThumbnailPriority.Prefetch || job.Followers.Count > 0) return false;
+            if (_prefetchByKey.TryGetValue(job.DupKey, out var registered) && ReferenceEquals(registered, job)) _prefetchByKey.Remove(job.DupKey);
+        }
+        return true;
+    }
+
     /// <summary>Under the gate: this job's read is over; returns the identical requests that were waiting for it.</summary>
     private List<Job>? EndReading(Job job)
     {
@@ -502,6 +522,8 @@ internal sealed class ThumbnailScheduler
     private void CompleteIo(Job job, ThumbnailPrepared? prepared, List<Job>? followers)
     {
         // No result at all (the request was cancelled before its read started): nothing to hand on; live waiters read the file themselves.
+        // A skipped look-ahead hit has no picture: only the job itself may complete with it (a waiter would get nothing).
+        if (prepared is { SkippedDiskHit: true } && (job.Token.IsCancellationRequested || followers is { Count: > 0 })) { prepared.Dispose(); prepared = null; }
         var owner = prepared is not null && !job.Token.IsCancellationRequested ? job
             : prepared is not null ? followers?.FirstOrDefault(f => !f.Token.IsCancellationRequested) : null;
         if (followers is not null)
@@ -540,6 +562,14 @@ internal sealed class ThumbnailScheduler
             Finish(job, null, "cancelled", cancelledJob: true);
         }
         var timing = owner.Timing;
+        if (prepared.SkippedDiskHit)
+        {
+            lock (_gate) ReleaseReservation(owner);
+            timing.Source = ThumbnailSource.DiskCache;
+            prepared.Dispose();
+            Finish(owner, null, "disk-cache-skipped");
+            return;
+        }
         if (prepared.Ready is { } ready)
         {
             lock (_gate) ReleaseReservation(owner);
@@ -676,7 +706,7 @@ internal sealed class ThumbnailScheduler
         timing.EndedAt = Stopwatch.GetTimestamp();
         timing.Outcome = outcome;
         if (outcome == "decoded") timing.Source = ThumbnailSource.Decoded;
-        if (result is not null && !cancelledJob && outcome != "memory") MemoryCache?.Put(ThumbnailMemoryCache.KeyFor(job.Request), result);
+        if (result is not null && !cancelledJob && outcome != "memory" && !(outcome == "disk-cache" && job.Priority == ThumbnailPriority.Prefetch)) MemoryCache?.Put(ThumbnailMemoryCache.KeyFor(job.Request), result);
         List<Job>? followers = null;
         lock (_gate)
         {

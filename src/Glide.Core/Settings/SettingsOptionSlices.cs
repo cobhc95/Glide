@@ -19,6 +19,8 @@ public readonly struct NavigationOptions(GlideSettingsState settings)
     public bool ConfirmHierarchicalFolderTraversal => settings.ConfirmHierarchicalFolderTraversal;
     public string HierarchicalPreviousFolderEntry => settings.HierarchicalPreviousFolderEntry;
     public int RateLimitMs => settings.NavigationRateLimitMs;
+    public string HoldDelay => settings.NavigationHoldDelay;
+    public bool HoldRamp => settings.NavigationHoldRamp;
     public string RateLimitInput => settings.NavigationRateLimitInput;
     public bool RateLimitShowIndicator => settings.NavigationRateLimitShowIndicator;
     public string RateLimitIndicatorPosition => settings.NavigationRateLimitIndicatorPosition;

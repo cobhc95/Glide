@@ -364,6 +364,7 @@ public partial class MainWindow : Window
         AddHandler(InputElement.KeyDownEvent, (_, e) => _lastKeyDownHadCtrl = e.KeyModifiers.HasFlag(KeyModifiers.Control), RoutingStrategies.Tunnel, true);
         AddHandler(InputElement.KeyUpEvent, (_, e) => { if (e.Key is Key.LeftCtrl or Key.RightCtrl) { _lastKeyDownHadCtrl = false; EndTabMruCycle(); } }, RoutingStrategies.Tunnel, true);
         Deactivated += (_, _) => { _lastKeyDownHadCtrl = false; EndTabMruCycle(); CloseActiveOwnedMenu(); };
+        InitIdleTrim();
         PositionChanged += (_, _) => CloseActiveOwnedMenu();
         AddHandler(InputElement.PointerPressedEvent, (_, e) =>
         {

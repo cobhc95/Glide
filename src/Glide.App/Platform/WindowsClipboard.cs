@@ -71,16 +71,11 @@ internal static partial class WindowsClipboard
         checked
         {
             var outputStride = source.Width * 4;
-            var pixelBytes = new byte[outputStride * source.Height];
-            for (var row = 0; row < source.Height; row++)
-            {
-                var sourceAddress = IntPtr.Add(framebuffer.Address, (source.Y + row) * framebuffer.RowBytes + source.X * 4);
-                Marshal.Copy(sourceAddress, pixelBytes, row * outputStride, outputStride);
-            }
-
-            var header = BitmapV5Header.Create(source.Width, source.Height, (uint)pixelBytes.Length);
+            // The rows are copied straight into the HGLOBAL: no intermediate managed copy of the frame.
+            var pixelLength = outputStride * source.Height;
+            var header = BitmapV5Header.Create(source.Width, source.Height, (uint)pixelLength);
             var headerSize = Marshal.SizeOf<BitmapV5Header>();
-            var memory = GlobalAlloc(GmemMoveable, (nuint)(headerSize + pixelBytes.Length));
+            var memory = GlobalAlloc(GmemMoveable, (nuint)(headerSize + pixelLength));
             if (memory == IntPtr.Zero) return false;
 
             try
@@ -90,7 +85,11 @@ internal static partial class WindowsClipboard
                 try
                 {
                     Marshal.StructureToPtr(header, pointer, false);
-                    Marshal.Copy(pixelBytes, 0, IntPtr.Add(pointer, headerSize), pixelBytes.Length);
+                    for (var row = 0; row < source.Height; row++)
+                    {
+                        var sourceAddress = IntPtr.Add(framebuffer.Address, (source.Y + row) * framebuffer.RowBytes + source.X * 4);
+                        CopyMemory(IntPtr.Add(pointer, headerSize + row * outputStride), sourceAddress, outputStride);
+                    }
                 }
                 finally { GlobalUnlock(memory); }
 
@@ -110,6 +109,9 @@ internal static partial class WindowsClipboard
             }
         }
     }
+
+    private static unsafe void CopyMemory(IntPtr destination, IntPtr source, int length) =>
+        Buffer.MemoryCopy((void*)source, (void*)destination, length, length);
 
     private static Avalonia.PixelRect Intersect(Avalonia.PixelRect a, Avalonia.PixelRect b)
     {

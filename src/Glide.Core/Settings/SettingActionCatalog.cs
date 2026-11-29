@@ -18,6 +18,7 @@ public static class SettingActionCatalog
     {
         ["navigation.endOfFolder"] = ["Do nothing", "Loop this folder", "Move to the next folder", "Move to the next folder in a new tab", "Go back to the previous folder", "Show Home", "Ask me each time"],
         ["navigation.hierarchicalPreviousEntry"] = ["First image", "Last image"],
+        ["navigation.holdDelay"] = ["Automatic", "200 ms", "300 ms", "400 ms", "500 ms"],
         ["navigation.rateLimitInput"] = ["Mouse only", "Keyboard only", "Both"],
         ["navigation.rateLimitIndicatorPosition"] = ["Top left", "Top right", "Bottom left", "Bottom right", "Centre"],
         ["appearance.theme"] = ["Dark", "Neutral", "Light"],

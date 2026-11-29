@@ -519,6 +519,17 @@ public sealed class WindowInWindowOverlayManager : IDisposable
         else RetireCompositionBitmap(item.Bitmap);
     }
 
+    /// <summary>True while any video overlay is playing (the idle memory trim waits).</summary>
+    public bool AnyVideoPlaying
+    {
+        get
+        {
+            foreach (var item in _items)
+                if (item.Video is { IsDisposed: false } video && video.Info is { Playing: true, Ended: false }) return true;
+            return false;
+        }
+    }
+
     /// <summary>Pauses or resumes every video overlay (e.g. while Glide is hidden in Speed Boost standby).</summary>
     public void SetVideosSuspended(bool suspended)
     {

@@ -368,6 +368,7 @@ public partial class MainWindow
         if ((e.Key == Key.Right && _heldNavigationDirection > 0) ||
             (e.Key == Key.Left && _heldNavigationDirection < 0))
         {
+            RecordHeldNavigationRelease();
             StopHeldNavigation(settle: true);
             e.Handled = true;
         }
@@ -468,6 +469,9 @@ public partial class MainWindow
         StopHeldNavigation(settle: false);
         _heldNavigationDirection = direction;
         _heldNavigationKeyIsDown = true;
+        _heldPressStartTimestamp = Stopwatch.GetTimestamp();
+        _heldActivationTimestamp = 0;
+        _heldPlaybackSteps = 0;
         _heldNavigationCts = new CancellationTokenSource();
         var token = _heldNavigationCts.Token;
         _ = RunHeldNavigationAsync(direction, token);
@@ -486,28 +490,75 @@ public partial class MainWindow
         if (settle) ScheduleRapidNavigationSettle();
     }
 
+    // Hold timing (5.2.3): the rules live in HeldNavigationTiming (learned threshold, overshoot, ramp); this window only
+    // supplies the clock. Taps (released before held playback) and overshoots (released within 150 ms of activation after
+    // at most one held step) feed the learned threshold from OnKeyUp.
+    private readonly HeldNavigationTiming _heldNavigationTiming = new();
+    private long _heldPressStartTimestamp;
+    private long _heldActivationTimestamp;
+    private int _heldPlaybackSteps;
+
+    private void RecordHeldNavigationRelease()
+    {
+        if (_heldPressStartTimestamp == 0) return;
+        var now = Stopwatch.GetTimestamp();
+        var pressMs = Stopwatch.GetElapsedTime(_heldPressStartTimestamp, now).TotalMilliseconds;
+        if (_heldActivationTimestamp == 0)
+        {
+            _heldNavigationTiming.OnTap(pressMs);
+            return;
+        }
+        var sinceActivationMs = Stopwatch.GetElapsedTime(_heldActivationTimestamp, now).TotalMilliseconds;
+        if (_heldNavigationTiming.OnHeldRelease(pressMs, sinceActivationMs, _heldPlaybackSteps))
+            _diagnostics.Write("navigation", "held_overshoot", new { pressMs = (int)pressMs, sinceActivationMs = (int)sinceActivationMs, thresholdMs = _heldNavigationTiming.AutomaticThresholdMs });
+    }
+
+    // Normal pace of held playback in ms: one render frame, or the navigation minimum interval when it applies to the keyboard.
+    private double HeldNavigationTargetIntervalMs()
+    {
+        const double frameMs = 1000.0 / 120.0;
+        var intervalMs = Math.Clamp(NavigationOptionsView.RateLimitMs, 0, 600000);
+        if (intervalMs > 0 && NavigationRateLimitAppliesTo(NavigationRateInput.Keyboard) && NavigationRateLimitAppliesInCurrentMode())
+            return Math.Max(frameMs, intervalMs);
+        return frameMs;
+    }
+
     private async Task RunHeldNavigationAsync(int direction, CancellationToken token)
     {
         // A fresh press is one normal navigation action, including the exact same sibling / hierarchical
         // folder-boundary policy used by status-bar/title-bar mouse buttons. Only if the key is STILL down
-        // after the hold threshold do we enter the reduced-resolution playback path. This makes a tap
-        // deterministic regardless of whether it lasts 30 ms or a few render frames.
-        const int holdActivationMs = 180;
+        // after the hold threshold (learned from this keyboard's taps, or pinned in Settings) do we enter the
+        // reduced-resolution playback path. This makes a tap deterministic regardless of whether it lasts
+        // 30 ms or 250 ms.
         var minimumFrameTime = TimeSpan.FromSeconds(1.0 / 120.0);
+        var pressStart = _heldPressStartTimestamp;
+        var holdActivationMs = _heldNavigationTiming.ThresholdMs(HeldNavigationTiming.ParseChoice(NavigationOptionsView.HoldDelay));
         try
         {
             await NavigateKeyboardAsync(direction);
             if (token.IsCancellationRequested) return;
 
-            await Task.Delay(holdActivationMs, token);
+            // The threshold counts from the key-down, not from when the first picture finished loading.
+            var waitMs = holdActivationMs - Stopwatch.GetElapsedTime(pressStart).TotalMilliseconds;
+            if (waitMs > 0) await Task.Delay(TimeSpan.FromMilliseconds(waitMs), token);
             if (token.IsCancellationRequested) return;
 
+            var activation = Stopwatch.GetTimestamp();
+            _heldActivationTimestamp = activation;
+            _heldPlaybackSteps = 0;
             _diagnostics.Write("navigation", "held_playback_started", new { direction, holdActivationMs });
+            var lastStep = 0L;
             while (!token.IsCancellationRequested)
             {
                 var started = Stopwatch.GetTimestamp();
-                if (TryAcceptNavigationRateLimit(NavigationRateInput.Keyboard, showIndicator: false))
+                var interval = HeldNavigationTiming.StepIntervalMs(
+                    Stopwatch.GetElapsedTime(activation, started).TotalMilliseconds,
+                    HeldNavigationTargetIntervalMs(), NavigationOptionsView.HoldRamp);
+                var due = lastStep == 0 || Stopwatch.GetElapsedTime(lastStep, started).TotalMilliseconds >= interval;
+                if (due && TryAcceptNavigationRateLimit(NavigationRateInput.Keyboard, showIndicator: false))
                 {
+                    lastStep = started;
+                    _heldPlaybackSteps++;
                     if (!await NavigateRapidStepAsync(direction, token)) break;
                 }
 

@@ -27,11 +27,68 @@ public static class FrameMemoryBudget
         return (w, h);
     }
 
+    /// <summary>Depth up to which both sides keep the full chosen depth (users who chose a small window keep it).</summary>
+    public const int SmallDepthKeptOnBothSides = 3;
+
     /// <summary>
-    /// Number of reduced (fit-size, not full) frames the decoded cache keeps: the prefetch window on both sides
-    /// (2 x depth) plus the current image and one spare. Counted in frames, not bytes, so a decoder scale that comes back
+    /// How many neighbours are kept ahead of and behind the current image. Decoding is far faster than held-arrow
+    /// browsing, so with a known travel direction the window is long ahead (at most 10) and short behind (a quarter of
+    /// the depth, 2..4); with no direction yet (first open, a jump) it is at most 6 each side. Depths 1-3 are kept as
+    /// chosen on both sides. Behind never exceeds the depth.
+    /// </summary>
+    public static (int Ahead, int Behind) PrefetchWindow(int prefetchDepth, int direction)
+    {
+        var depth = Math.Max(1, prefetchDepth);
+        if (depth <= SmallDepthKeptOnBothSides) return (depth, depth);
+        if (direction == 0)
+        {
+            var side = Math.Min(depth, 6);
+            return (side, side);
+        }
+        var behind = Math.Min(depth, Math.Clamp((int)Math.Ceiling(depth / 4.0), 2, 4));
+        return (Math.Min(depth, 10), behind);
+    }
+
+    /// <summary>
+    /// Number of reduced (fit-size, not full) frames the decoded cache keeps: the prefetch window (ahead + behind) plus
+    /// the current image and one spare. Counted in frames, not bytes, so a decoder scale that comes back
     /// a little above the fit box can never push a frame of the window out. Older reduced frames beyond it are evicted
     /// (they would only be reached by a jump, which re-prefetches anyway).
     /// </summary>
-    public static int NeighbourFrameLimit(int prefetchDepth) => 2 * Math.Max(1, prefetchDepth) + 2;
+    public static int NeighbourFrameLimit(int prefetchDepth, int direction)
+    {
+        var (ahead, behind) = PrefetchWindow(prefetchDepth, direction);
+        return ahead + behind + 2;
+    }
+
+    /// <summary>Direction-less limit (jump / first open window).</summary>
+    public static int NeighbourFrameLimit(int prefetchDepth) => NeighbourFrameLimit(prefetchDepth, 0);
+
+    /// <summary>Neighbours up to this many steps from the current image keep fit-size frames (Near tier).</summary>
+    public const int NearTierSteps = 3;
+
+    /// <summary>Each side of the box a Far-tier neighbour is prepared at, as a fraction of the fit box (about a quarter of the bytes).</summary>
+    public const double FarTierScale = 0.5;
+
+    /// <summary>
+    /// 5.2.3 RAM (audit #12): Near neighbours (1-<see cref="NearTierSteps"/> steps) keep the fit-size frame; farther ones are
+    /// prepared at <see cref="FarTierScale"/> of the box and upgraded to fit size as soon as the window moves them within
+    /// <see cref="NearTierSteps"/>. A depth of at most <see cref="NearTierSteps"/> is therefore all Near.
+    /// </summary>
+    public static NeighbourTier TierForStep(int stepDistance) =>
+        Math.Abs(stepDistance) > NearTierSteps ? NeighbourTier.Far : NeighbourTier.Near;
+
+    /// <summary>Box a neighbour of <paramref name="tier"/> is prepared at: the fit box for Near, half of each side for Far (at least 1 px).</summary>
+    public static (int Width, int Height) TierBox(NeighbourTier tier, int boxWidth, int boxHeight)
+    {
+        if (tier == NeighbourTier.Near || boxWidth <= 0 || boxHeight <= 0) return (boxWidth, boxHeight);
+        return (Math.Max(1, (int)Math.Ceiling(boxWidth * FarTierScale)), Math.Max(1, (int)Math.Ceiling(boxHeight * FarTierScale)));
+    }
+}
+
+/// <summary>Size tier of a prefetched neighbour (<see cref="FrameMemoryBudget.TierForStep"/>).</summary>
+public enum NeighbourTier
+{
+    Near,
+    Far
 }

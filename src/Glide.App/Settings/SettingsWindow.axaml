@@ -196,6 +196,7 @@
                 <Grid ColumnDefinitions="270,150,*" Margin="6,0,0,0"><TextBlock Text="Compressed cache budget (MB)" VerticalAlignment="Center"/><NumericUpDown x:Name="CompressedCacheMbBox" Grid.Column="1" Minimum="32" Maximum="2048"/></Grid>
                 <Grid ColumnDefinitions="270,150,*" Margin="6,0,0,0"><TextBlock Text="Decoded-frame budget (MB)" VerticalAlignment="Center"/><NumericUpDown x:Name="DecodedCacheMbBox" Grid.Column="1" Minimum="32" Maximum="2048"/></Grid>
                 <CheckBox x:Name="PurgeCacheCheck" Content="Purge compressed and decoded caches when Glide is minimized"/>
+                <CheckBox x:Name="TrimWhenIdleCheck" Content="Give memory back when idle (after a minute without input, or 30 s in the background)"/>
                 <Grid ColumnDefinitions="270,150,*" Margin="6,0,0,0"><TextBlock Text="Thumbnails loaded at once" VerticalAlignment="Center"/><ComboBox x:Name="ThumbnailLanesCombo" Grid.Column="1" Width="150" ToolTip.Tip="Explorer thumbnails decoded at the same time. Automatic: 12 on a 16-thread PC. A fixed number is lowered to what free memory allows."><ComboBoxItem Content="Automatic"/><ComboBoxItem Content="4"/><ComboBoxItem Content="8"/><ComboBoxItem Content="12"/><ComboBoxItem Content="16"/><ComboBoxItem Content="24"/><ComboBoxItem Content="32"/></ComboBox></Grid>
                 <CheckBox x:Name="ThumbnailPrepareFolderCheck" Content="Prepare thumbnails for the whole folder in the background"/>
             </StackPanel>
@@ -440,7 +441,15 @@
                   <NumericUpDown x:Name="NavigationRateLimitMsBox" Grid.Column="1" Minimum="0" Maximum="600000" Increment="1"/>
                   <TextBlock Grid.Column="2" Classes="phaseNote" Text="0 = unlimited. Default: 120 ms. Any millisecond value may be used." VerticalAlignment="Center" Margin="8,0,0,0"/>
                 </Grid>
-                <TextBlock x:Name="NavigationRateLimitHelpText" Classes="phaseNote" Text="Raise this if one key press skips several pictures (common on laptop keyboards). Lower it for faster browsing. 0 = no limit." TextWrapping="Wrap" Margin="6,-4,8,2"/>
+                <TextBlock x:Name="NavigationRateLimitHelpText" Classes="phaseNote" Text="Lower this for faster browsing. 0 = no limit. If one key press skips a picture on a laptop keyboard, use Holding a key browses after (Automatic) below instead." TextWrapping="Wrap" Margin="6,-4,8,2"/>
+                <Grid ColumnDefinitions="300,220,*" Margin="6,0,0,0">
+                  <TextBlock Text="Holding a key browses after" VerticalAlignment="Center"/>
+                  <ComboBox x:Name="NavigationHoldDelayCombo" Grid.Column="1" Width="210" ToolTip.Tip="Automatic learns how long your taps last on this keyboard, so one press never skips a picture, while holding still browses at full speed.">
+                    <ComboBoxItem Content="Automatic"/><ComboBoxItem Content="200 ms"/><ComboBoxItem Content="300 ms"/><ComboBoxItem Content="400 ms"/><ComboBoxItem Content="500 ms"/>
+                  </ComboBox>
+                </Grid>
+                <CheckBox x:Name="NavigationHoldRampCheck" Content="Start slower, then speed up when holding" Margin="6,0,0,0"
+                          ToolTip.Tip="Held browsing starts at about 4 pictures a second and reaches full speed within a second."/>
                 <CheckBox x:Name="NavigationSkipHintCheck" Content="Tell me when a key press seems to skip pictures" Margin="6,0,0,0"
                           ToolTip.Tip="Shows a small hint (at most once every 5 minutes) when one press of a next / previous key seems to skip several pictures."/>
                 <Grid ColumnDefinitions="300,220,*" Margin="6,0,0,0">
@@ -1015,7 +1024,7 @@
             <controls:SettingsCard CardId="windows-diagnostics" Title="Diagnostics" Subtitle="Diagnostic export and startup timing log" Icon="Developer" IsExpanded="False">
               <StackPanel Classes="settingsCardBody" Spacing="10">
                 <TextBlock Text="Diagnostics are permanent product infrastructure. Export always writes the ZIP to Downloads and now includes UI screenshots, geometry, settings state/effect coverage and structural tests." Classes="phaseNote" Margin="0,8,0,0"/>
-                <WrapPanel ItemSpacing="12" LineSpacing="8" Margin="0,8,0,0" controls:SettingsCard.SettingIds="developer.diagnostics"><Button Classes="secondaryAction" Content="Run Diagnostics" Click="RunDiagnosticsClicked" MinWidth="190"/><Button x:Name="ExportDiagnosticsButton" Classes="secondaryAction" Content="Export Diagnostic ZIP" Click="ExportDiagnosticsClicked" MinWidth="210"/></WrapPanel>
+                <WrapPanel ItemSpacing="12" LineSpacing="8" Margin="0,8,0,0" controls:SettingsCard.SettingIds="developer.diagnostics"><Button Classes="secondaryAction" Content="Run Diagnostics" Click="RunDiagnosticsClicked" MinWidth="190"/><Button x:Name="ExportDiagnosticsButton" Classes="secondaryAction" Content="Export Diagnostic ZIP" Click="ExportDiagnosticsClicked" MinWidth="210"/><Button Classes="secondaryAction" Content="Memory report" Click="MemoryReportClicked" MinWidth="190"/></WrapPanel>
                 <CheckBox x:Name="StartupDiagnosticsCheck" Content="Write lightweight startup timing JSONL"/>
             </StackPanel>
           </controls:SettingsCard>

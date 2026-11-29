@@ -18,10 +18,15 @@ public static class ImageSaveService
     public static async Task SaveAsync(Bitmap source, ImageEditTransform transform, string destination,
         float jpegQuality = ImageEncodeOptions.DefaultQuality, CancellationToken token = default, string? sourcePath = null, SaveFormat? format = null)
     {
-        format ??= ResolveFormat(destination);
         var width = source.PixelSize.Width;
         var height = source.PixelSize.Height;
         if (width <= 0 || height <= 0) throw new InvalidOperationException("No image pixels to save.");
+
+        // The copy below is a second full-resolution frame: refuse (a normal "Save failed" notice) rather than risk an OOM crash.
+        if (DecodeMemoryGuard.ExceedsPixelCap(new ImageDimensions(width, height)) || !DecodeMemoryGuard.FitsAvailableMemory(new ImageDimensions(width, height)))
+            throw new ImageSaveRefusedException("This image is too large to save with the memory currently available. Close other apps or tabs and try again.");
+
+        format ??= ResolveFormat(destination);
 
         // Copy pixels on the caller's thread; the bitmap may be released by the viewer afterwards.
         var stride = checked(width * 4);

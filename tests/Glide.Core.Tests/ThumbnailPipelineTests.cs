@@ -522,4 +522,62 @@ public sealed class ThumbnailPipelineTests : IDisposable
             return _inner.Decode(request, prepared, timing);
         }
     }
+
+    // ---- memory budget (5.2.3) --------------------------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(true, true, 16L * 1024 * 1024 * 1024, 96)]
+    [InlineData(false, true, 16L * 1024 * 1024 * 1024, 64)]
+    [InlineData(true, false, 16L * 1024 * 1024 * 1024, 256)]
+    [InlineData(false, false, 16L * 1024 * 1024 * 1024, 64)]
+    [InlineData(true, true, 1024L * 1024 * 1024, 40)]   // 4% of 1 GB = 40 MB
+    [InlineData(true, false, 512L * 1024 * 1024, 32)]   // 4% = 20 MB, floor 32 MB
+    [InlineData(true, true, 0L, 96)]                    // unknown total: no cap
+    public void Memory_cache_size_follows_disk_cache_and_is_capped_by_available_memory(bool prepare, bool disk, long total, int expectedMb)
+    {
+        var bytes = ThumbnailMemoryCache.SizeFor(prepare, disk, total);
+        Assert.Equal(expectedMb, (int)(bytes / (1024 * 1024)));
+    }
+
+    [Fact]
+    public async Task Look_ahead_skips_tiles_the_disk_cache_holds_and_keeps_them_out_of_the_memory_cache()
+    {
+        ThumbnailDiskCache.Configure(true, _dir.Combine("cache"), 64L * 1024 * 1024);
+        var paths = MakeJpegs(3, "skip");
+        var scheduler = new ThumbnailScheduler(2, new ThumbnailPipeline { UseWindowsCache = false }, ioLanes: 2, timeout: TimeSpan.FromSeconds(30))
+        {
+            MemoryCache = new ThumbnailMemoryCache(16L * 1024 * 1024),
+        };
+        // Cold: look-ahead decodes and stores in both caches.
+        foreach (var path in paths) (await scheduler.RunAsync(RequestFor(path), ThumbnailPriority.Prefetch, CancellationToken.None))?.Dispose();
+        Assert.True(ThumbnailDiskCache.Current!.WaitForWrites(TimeSpan.FromSeconds(10)));
+        scheduler.MemoryCache.Clear();
+        Assert.Equal(0, scheduler.MemoryCache.Count);
+
+        // Warm: the disk cache holds them: look-ahead does nothing and the memory cache stays empty.
+        foreach (var path in paths)
+        {
+            var skipped = await scheduler.RunAsync(RequestFor(path), ThumbnailPriority.Prefetch, CancellationToken.None, out var timing);
+            Assert.Null(skipped);
+            Assert.Equal("disk-cache-skipped", timing.Outcome);
+        }
+        Assert.Equal(0, scheduler.MemoryCache.Count);
+
+        // A visible tile still gets its picture (from the disk cache) and then lives in the memory cache.
+        using var visible = await scheduler.RunAsync(RequestFor(paths[0]), ThumbnailPriority.Visible, CancellationToken.None);
+        Assert.NotNull(visible);
+        Assert.Equal(1, scheduler.MemoryCache.Count);
+    }
+
+    [Fact]
+    public void Read_ahead_buffers_come_from_the_private_pool_and_the_default_budget_is_96_MB()
+    {
+        var buffer = ThumbnailPipeline.BytePool.Rent(3 * 1024 * 1024);
+        ThumbnailPipeline.BytePool.Return(buffer);
+        Assert.NotSame(System.Buffers.ArrayPool<byte>.Shared, ThumbnailPipeline.BytePool);
+        var source = File.ReadAllText(Path.Combine(SourceText.RepoRoot, "src", "Glide.App", "Services", "ThumbnailScheduler.cs"));
+        Assert.Contains("maxBufferedBytes = 96L * 1024 * 1024", source);
+        var pipeline = File.ReadAllText(Path.Combine(SourceText.RepoRoot, "src", "Glide.App", "Services", "ThumbnailPipeline.cs"));
+        Assert.DoesNotContain("ArrayPool<byte>.Shared", pipeline);
+    }
 }

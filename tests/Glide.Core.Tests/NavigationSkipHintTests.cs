@@ -295,7 +295,7 @@ public sealed class NavigationSkipHintWindowTests
                 Assert.True(ReferenceEquals(highlighted, box) || highlighted!.GetLogicalDescendants().Contains(box), "the highlighted row holds the interval box");
                 // Hint B: the help line sits in the same card.
                 var help = settings.FindControl<TextBlock>("NavigationRateLimitHelpText")!;
-                Assert.Equal("Raise this if one key press skips several pictures (common on laptop keyboards). Lower it for faster browsing. 0 = no limit.", help.Text);
+                Assert.Equal("Lower this for faster browsing. 0 = no limit. If one key press skips a picture on a laptop keyboard, use Holding a key browses after (Automatic) below instead.", help.Text);
                 Assert.Contains("phaseNote", help.Classes);
                 Assert.Contains(help, card.GetLogicalDescendants());
             }

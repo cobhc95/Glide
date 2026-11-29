@@ -68,6 +68,7 @@ public partial class MainWindow
         _loadCts?.Dispose();
         _loadCts = CancellationTokenSource.CreateLinkedTokenSource(_windowLifetimeCts.Token);
         var tabId = _workspace.Active?.Id ?? Guid.Empty;
+        _lastImageRequestTick = Environment.TickCount64; // idle trim: a recent unfinished request counts as a decode in flight
         return new ImageRequestContext(
             _windowLifetimeId, tabId, Volatile.Read(ref _workspaceEpoch),
             Interlocked.Increment(ref _imageRequestId), path, _loadCts.Token);
@@ -386,7 +387,18 @@ public partial class MainWindow
             // A newer click may have arrived while this frame was being attached. Do not let an
             // older continuation perform workspace/status work after it has become obsolete.
             if (!IsRequestCurrent(request, requirePresented: true))
+            {
+                // The replaced frames were already detached above: give their leases back too (5.2.3 audit).
+                if (old is not null && !ReferenceEquals(old, result.Bitmap))
+                    RetireOldFrameAfterFence(renderedTask, old, retiredInteraction, request, path);
+                else
+                {
+                    if (old is not null && _loader.GetLeaseCount(old) > 1) _loader.ReleaseBitmap(old);
+                    if (retiredInteraction is not null && !ReferenceEquals(retiredInteraction, result.Bitmap))
+                        RetireOldFrameAfterFence(renderedTask, retiredInteraction, null, request, path);
+                }
                 return new PresentationOutcome(PresentationStatus.Cancelled, request);
+            }
 
             if (old is not null && !ReferenceEquals(old, result.Bitmap))
             {
@@ -395,26 +407,7 @@ public partial class MainWindow
                     request = request.ImageRequestId, path, oldWidth = previousFrame.SourceSize.Width, oldHeight = previousFrame.SourceSize.Height,
                     newWidth = sourceWidth, newHeight = sourceHeight, rapidPreviewOnly
                 });
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        var safeToRetire = await renderedTask.ConfigureAwait(false);
-                        _diagnostics.Write("render", "bitmap_retire_fence", new { request = request.ImageRequestId, path, safeToRetire });
-                        if (safeToRetire)
-                        {
-                            Dispatcher.UIThread.Post(() =>
-                            {
-                                // The new frame crossed the compositor fence: the replaced frames give
-                                // back their presentation leases (deterministic disposal once unowned).
-                                RetirePresentedBitmap(old);
-                                if (retiredInteraction is not null && !ReferenceEquals(retiredInteraction, old))
-                                    RetirePresentedBitmap(retiredInteraction);
-                            }, DispatcherPriority.Background);
-                        }
-                    }
-                    catch { /* retiring the old bitmap is cleanup; the new image is already shown */ }
-                });
+                RetireOldFrameAfterFence(renderedTask, old, retiredInteraction, request, path);
             }
             else if (old is not null && _loader.GetLeaseCount(old) > 1)
             {
@@ -558,7 +551,9 @@ public partial class MainWindow
 
     private async Task WarmSurroundingFoldersAsync(string currentPath)
     {
-        var count = Math.Clamp(_settings.PrefetchSiblingFolderImageCount, 1, 30);
+        // On a local fixed drive the OS file cache already holds these, and the compressed cache is smaller there: warm only a couple.
+        var count = Glide.Imaging.CompressedCacheDriveCaps.SiblingWarmCount(
+            Math.Clamp(_settings.PrefetchSiblingFolderImageCount, 1, 30), Glide.Imaging.CompressedCacheDriveCaps.IsLocalFixed(currentPath));
         var options = new SiblingFolderNavigationOptions(
             NavigationOptionsView.FolderNavIncludeHidden,
             NavigationOptionsView.FolderNavWrap,
@@ -850,6 +845,36 @@ public partial class MainWindow
             return;
         _loader.ReleaseBitmap(bitmap);
     }
+
+    /// <summary>
+    /// A replaced frame gives its presentation lease back once the new frame crossed the compositor fence. When the fence
+    /// fails (2 s timeout or cancellation) the old frame must not stay leased for the life of the process (5.2.3 RAM audit):
+    /// it is retired after <see cref="FenceFailureRetireDelayMs"/>, long enough for the compositor to stop drawing it.
+    /// <see cref="RetirePresentedBitmap"/> still refuses to release a frame that is on screen again.
+    /// </summary>
+    private void RetireOldFrameAfterFence(Task<bool> renderedTask, Bitmap old, Bitmap? retiredInteraction, in ImageRequestContext request, string path)
+    {
+        var requestId = request.ImageRequestId;
+        _ = Task.Run(async () =>
+        {
+            var safeToRetire = false;
+            try { safeToRetire = await renderedTask.ConfigureAwait(false); } catch { /* a faulted fence counts as failed */ }
+            try
+            {
+                _diagnostics.Write("render", "bitmap_retire_fence", new { request = requestId, path, safeToRetire });
+                if (!safeToRetire) await Task.Delay(FenceFailureRetireDelayMs).ConfigureAwait(false);
+                Dispatcher.UIThread.Post(() =>
+                {
+                    RetirePresentedBitmap(old);
+                    if (retiredInteraction is not null && !ReferenceEquals(retiredInteraction, old))
+                        RetirePresentedBitmap(retiredInteraction);
+                }, DispatcherPriority.Background);
+            }
+            catch { /* retiring the old bitmap is cleanup; the new image is already shown */ }
+        });
+    }
+
+    internal const int FenceFailureRetireDelayMs = 2500;
 
     private void ShowNavigationBoundaryNotice(int direction) =>
         ShowViewerNotice(direction >= 0 ? "End of folder — no next image" : "Start of folder — no previous image");

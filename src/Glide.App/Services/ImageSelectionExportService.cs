@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Media.Imaging;
 using Glide.Core;
+using Glide.Imaging;
 using Glide.Imaging.Encoders;
 
 namespace Glide.App.Services;
@@ -16,6 +17,9 @@ public static class ImageSelectionExportService
         if (selection.Width <= 0 || selection.Height <= 0) throw new ArgumentException("Selection is empty.", nameof(selection));
         if (selection.X < 0 || selection.Y < 0 || selection.Right > source.PixelSize.Width || selection.Bottom > source.PixelSize.Height)
             throw new ArgumentOutOfRangeException(nameof(selection), "Selection is outside the source image.");
+        var selectionSize = new ImageDimensions(selection.Width, selection.Height);
+        if (DecodeMemoryGuard.ExceedsPixelCap(selectionSize) || !DecodeMemoryGuard.FitsAvailableMemory(selectionSize))
+            throw new ImageSaveRefusedException("This region is too large to export with the memory currently available. Close other apps or tabs and try again.");
         format ??= ImageSaveService.ResolveFormat(destination);
         await Task.Run(() =>
         {

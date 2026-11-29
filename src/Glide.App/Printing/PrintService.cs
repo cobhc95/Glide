@@ -142,6 +142,11 @@ public static class PrintService
         cancellationToken.ThrowIfCancellationRequested();
         progress?.Report("Preparing image…");
 
+        // GDI+ decodes the full frame again (32bpp): refuse before allocating when it cannot fit.
+        var printDimensions = new Glide.Imaging.ImageDimensions(request.ImageWidthPx, request.ImageHeightPx);
+        if (printDimensions.IsValid && !Glide.Imaging.DecodeMemoryGuard.AllowsFullDecode(printDimensions))
+            throw new InvalidOperationException("This image is too large to print with the memory currently available. Close other apps or tabs and try again.");
+
         // Decode once on a worker thread. The stream supplier re-encodes the already
         // EXIF-oriented full-resolution Avalonia bitmap to lossless PNG, so GDI+ sees
         // exactly the pixels Glide displays (no viewport chrome, zoom or pan baked in).

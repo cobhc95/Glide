@@ -294,7 +294,7 @@ internal static partial class Program
     // 512 MiB intentionally covers a ~100 MP 32-bpp frame (~381 MiB) plus normal UI resources. This is
     // a cache ceiling, not an eager allocation. Do not reduce this back to Avalonia's default without
     // re-running the large-image selection benchmark on Windows.
-    private const long GlideGpuResourceCacheBytes = 512L * 1024 * 1024;
+    internal const long GlideGpuResourceCacheBytes = 512L * 1024 * 1024;
 
     public static AppBuilder BuildAvaloniaApp()
     {

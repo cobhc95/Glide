@@ -21,6 +21,19 @@ internal sealed class ThumbnailMemoryCache
     public ThumbnailMemoryCache(long maxBytes) => MaxBytes = Math.Max(0, maxBytes);
 
     public long MaxBytes { get; private set; }
+
+    /// <summary>
+    /// Size of the in-memory LRU. With the disk cache on, the disk is what makes a scroll fast, so the LRU only smooths the
+    /// visible neighbourhood: 96 MB with whole-folder preparation (64 MB without). Without the disk cache it is the only
+    /// store: 256 MB with preparation. Never more than 4% of the memory the GC may use (floor 32 MB); unknown (0) = no cap.
+    /// </summary>
+    internal static long SizeFor(bool prepareFolder, bool diskCacheOn, long totalAvailableMemoryBytes)
+    {
+        const long mb = 1024 * 1024;
+        var wanted = (prepareFolder ? (diskCacheOn ? 96L : 256L) : 64L) * mb;
+        if (totalAvailableMemoryBytes <= 0) return wanted;
+        return Math.Min(wanted, Math.Max(32L * mb, totalAvailableMemoryBytes / 100 * 4));
+    }
     public long Bytes { get { lock (_gate) return _bytes; } }
     public int Count { get { lock (_gate) return _map.Count; } }
 

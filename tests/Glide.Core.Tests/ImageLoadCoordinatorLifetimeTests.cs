@@ -309,6 +309,47 @@ public sealed class ImageLoadCoordinatorLifetimeTests : IDisposable
     }
 
     [Fact]
+    public async Task FarTierNeighbours_AreHalfSizeNeverFull_AndUpgradedWhenTheWindowMovesWithinThreeSteps()
+    {
+        var paths = Enumerable.Range(0, 12).Select(i => WriteImage($"tier_{i:00}.jpg", 2400, 1800, i)).ToArray();
+        var backend = new CountingBackend();
+        var policy = Policy(previewBox: 600, prefetch: true) with
+        {
+            PrefetchDepth = 6, DecoderScaledFirstFrame = true, PrefetchBoxWidth = 600, PrefetchBoxHeight = 450
+        };
+        using var loader = new ImageLoadCoordinator(backend) { Policy = policy };
+
+        loader.SchedulePrefetch(paths, 0, 1); // ahead 1..6: steps 1-3 Near, 4-6 Far
+        await Wait.UntilAsync(() => loader.GetCacheSnapshot().DecodedItems >= 6, "6 neighbours decoded");
+        for (var i = 1; i <= 3; i++)
+        {
+            var near = loader.PeekPreparedForTests(paths[i])!.Value;
+            Assert.False(near.IsFar);
+            Assert.InRange(near.Width, 590, 700); // fit box 600 x 450
+        }
+        for (var i = 4; i <= 6; i++)
+        {
+            var far = loader.PeekPreparedForTests(paths[i])!.Value;
+            Assert.True(far.IsFar);
+            Assert.False(far.IsFull);
+            Assert.InRange(far.Width, 290, 400); // half of the fit box, roughly a quarter of the bytes
+        }
+        Assert.Equal(0, backend.FullDecodes); // far frames are never escalated to a full decode
+
+        loader.SchedulePrefetch(paths, 2, 1); // window now 3..8 (+ 1, 0 behind): 4 and 5 come within 3 steps
+        await Wait.UntilAsync(() =>
+            loader.PeekPreparedForTests(paths[4]) is { IsFar: false } && loader.PeekPreparedForTests(paths[5]) is { IsFar: false } &&
+            loader.PeekPreparedForTests(paths[7]) is not null && loader.PeekPreparedForTests(paths[8]) is not null,
+            "4 and 5 upgraded, 7 and 8 prepared");
+        Assert.InRange(loader.PeekPreparedForTests(paths[4])!.Value.Width, 590, 700);
+        Assert.InRange(loader.PeekPreparedForTests(paths[5])!.Value.Width, 590, 700);
+        Assert.True(loader.PeekPreparedForTests(paths[6])!.Value.IsFar); // still 4 steps away
+        Assert.True(loader.PeekPreparedForTests(paths[8])!.Value.IsFar);
+        Assert.InRange(loader.PeekPreparedForTests(paths[8])!.Value.Width, 290, 400);
+        Assert.Equal(0, backend.FullDecodes);
+    }
+
+    [Fact]
     public async Task ForegroundJoinsAnInflightNeighbourDecode()
     {
         var paths = Enumerable.Range(0, 2).Select(i => WriteImage($"join_{i}.png", 3000, 2000, i)).ToArray();
@@ -509,5 +550,29 @@ public sealed class ImageLoadCoordinatorLifetimeTests : IDisposable
         Assert.Equal(2, new ImageHardwareProfile(GlideHardwareTier.Mainstream, 8, 16L << 30).SpeculativeDecodeLanes);
         Assert.Equal(4, new ImageHardwareProfile(GlideHardwareTier.HighEnd, 16, 32L << 30).SpeculativeDecodeLanes);
         Assert.Equal(6, new ImageHardwareProfile(GlideHardwareTier.HighEnd, 64, 128L << 30).SpeculativeDecodeLanes);
+    }
+
+    [Fact]
+    public async Task TrimForIdle_KeepsCurrentAndListedNeighbours_DropsTheRest()
+    {
+        var paths = Enumerable.Range(0, 5).Select(i => WriteImage($"idle{i}.png", 640, 480, i)).ToArray();
+        var log = new DisposalLog();
+        using var loader = new ImageLoadCoordinator { Policy = Policy() };
+        log.Attach(loader);
+        var results = new List<ImageLoadResult>();
+        foreach (var path in paths) results.Add((await loader.LoadForegroundAsync(path, loader.Policy))!);
+        loader.SetActivePath(paths[2]);
+        foreach (var r in results) loader.ReleaseBitmap(r.Bitmap); // loads leased them; nothing is on screen in this test
+
+        var released = loader.TrimForIdle(new[] { paths[1], paths[3] });
+
+        Assert.True(released > 0);
+        Assert.Equal(3, loader.GetCacheSnapshot().DecodedItems);
+        Assert.True(loader.IsBitmapCached(results[1].Bitmap));
+        Assert.True(loader.IsBitmapCached(results[2].Bitmap));
+        Assert.True(loader.IsBitmapCached(results[3].Bitmap));
+        Assert.False(loader.IsBitmapCached(results[0].Bitmap));
+        Assert.False(loader.IsBitmapCached(results[4].Bitmap));
+        Assert.False(log.AnyDuplicates);
     }
 }

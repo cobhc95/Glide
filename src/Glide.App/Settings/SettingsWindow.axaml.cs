@@ -471,6 +471,7 @@ public partial class SettingsWindow : Window
             UpdateEndOfFolderDependentControls();
             SelectByText(HierarchicalPreviousFolderEntryCombo, string.IsNullOrWhiteSpace(s.HierarchicalPreviousFolderEntry) ? "First image" : s.HierarchicalPreviousFolderEntry);
             NavigationRateLimitMsBox.Value = Math.Clamp(s.NavigationRateLimitMs, 0, 600000);
+            SelectByText(NavigationHoldDelayCombo, string.IsNullOrWhiteSpace(s.NavigationHoldDelay) ? "Automatic" : s.NavigationHoldDelay);
             SelectByText(NavigationRateLimitInputCombo, string.IsNullOrWhiteSpace(s.NavigationRateLimitInput) ? "Both" : s.NavigationRateLimitInput);
             SelectByText(NavigationRateLimitIndicatorPositionCombo, string.IsNullOrWhiteSpace(s.NavigationRateLimitIndicatorPosition) ? "Top left" : s.NavigationRateLimitIndicatorPosition);
             NewExplorerTabDefaultDirectoryBox.Text = s.NewExplorerTabDefaultDirectory;
@@ -726,6 +727,7 @@ public partial class SettingsWindow : Window
         state.EndOfFolderAction = Glide.Core.Navigation.EndOfFolderActions.Normalize(SelectedText(EndOfFolderActionCombo, Glide.Core.Navigation.EndOfFolderActions.Default));
         state.HierarchicalPreviousFolderEntry = SelectedText(HierarchicalPreviousFolderEntryCombo, "First image");
         state.NavigationRateLimitMs = (int)(NavigationRateLimitMsBox.Value ?? 0);
+        state.NavigationHoldDelay = SelectedText(NavigationHoldDelayCombo, "Automatic");
         state.NavigationRateLimitInput = SelectedText(NavigationRateLimitInputCombo, "Both");
         state.NavigationRateLimitIndicatorPosition = SelectedText(NavigationRateLimitIndicatorPositionCombo, "Top left");
         state.NewExplorerTabDefaultDirectory = NewExplorerTabDefaultDirectoryBox.Text?.Trim() ?? string.Empty;
@@ -2325,6 +2327,7 @@ public partial class SettingsWindow : Window
             case "developer.diagnostics":
                 yield return B("Run", b => RunDiagnosticsClicked(b, new RoutedEventArgs()));
                 yield return B("Export ZIP", b => ExportDiagnosticsClicked(b, new RoutedEventArgs()));
+                yield return B("Memory report", b => MemoryReportClicked(b, new RoutedEventArgs()));
                 break;
         }
     }
@@ -2384,7 +2387,7 @@ public partial class SettingsWindow : Window
     {
         void M(string id, Control control) => _settingControls[id] = control;
         M("general.recentHistory", RecentHistoryCheck); M("search.showRelatedResults", SearchShowRelatedCheck); M("general.historySize", HistorySizeBox); M("windows.rememberPlacement", RememberPlacementCheck); M("general.openFileDefaultDirectory", OpenFileDefaultDirectoryBox);
-        M("general.singleInstance", ReuseSingleInstanceCheck); M("navigation.endOfFolder", EndOfFolderActionCombo); M("navigation.hierarchicalFolders", HierarchicalFolderTraversalCheck); M("navigation.confirmHierarchicalBoundary", ConfirmHierarchicalFolderTraversalCheck); M("navigation.hierarchicalPreviousEntry", HierarchicalPreviousFolderEntryCombo); M("navigation.rateLimitMs", NavigationRateLimitMsBox); M("navigation.rateLimitInput", NavigationRateLimitInputCombo); M("navigation.rateLimitIndicator", NavigationRateLimitIndicatorCheck); M("navigation.skipHint", NavigationSkipHintCheck); M("navigation.delayedPermanentDelete", DelayedPermanentDeleteCheck); M("navigation.rateLimitIndicatorPosition", NavigationRateLimitIndicatorPositionCombo); M("navigation.rateLimitWindowed", NavigationRateLimitWindowedCheck); M("navigation.rateLimitFullscreen", NavigationRateLimitFullscreenCheck); M("navigation.rateLimitSlideshow", NavigationRateLimitSlideshowCheck); M("general.lastOpenLocation", RememberLastOpenCheck); M("general.newExplorerTabLastLocation", NewExplorerTabLastLocationCheck); M("general.newExplorerTabDefaultDirectory", NewExplorerTabDefaultDirectoryBox);
+        M("general.singleInstance", ReuseSingleInstanceCheck); M("navigation.endOfFolder", EndOfFolderActionCombo); M("navigation.hierarchicalFolders", HierarchicalFolderTraversalCheck); M("navigation.confirmHierarchicalBoundary", ConfirmHierarchicalFolderTraversalCheck); M("navigation.hierarchicalPreviousEntry", HierarchicalPreviousFolderEntryCombo); M("navigation.rateLimitMs", NavigationRateLimitMsBox); M("navigation.rateLimitInput", NavigationRateLimitInputCombo); M("navigation.holdDelay", NavigationHoldDelayCombo); M("navigation.holdRamp", NavigationHoldRampCheck); M("navigation.rateLimitIndicator", NavigationRateLimitIndicatorCheck); M("navigation.skipHint", NavigationSkipHintCheck); M("navigation.delayedPermanentDelete", DelayedPermanentDeleteCheck); M("navigation.rateLimitIndicatorPosition", NavigationRateLimitIndicatorPositionCombo); M("navigation.rateLimitWindowed", NavigationRateLimitWindowedCheck); M("navigation.rateLimitFullscreen", NavigationRateLimitFullscreenCheck); M("navigation.rateLimitSlideshow", NavigationRateLimitSlideshowCheck); M("general.lastOpenLocation", RememberLastOpenCheck); M("general.newExplorerTabLastLocation", NewExplorerTabLastLocationCheck); M("general.newExplorerTabDefaultDirectory", NewExplorerTabDefaultDirectoryBox);
         M("appearance.theme", ThemeCombo); M("appearance.explorerTheme", ExplorerThemeCombo); M("appearance.accent", AccentCombo); M("appearance.glowColor", GlowCombo); M("appearance.background", MainBackgroundCombo); M("appearance.glowIntensity", GlowIntensityBox);
         M("general.showRecentOnHome", ShowRecentOnHomeCheck); M("general.confirmDiscardSettings", ConfirmDiscardSettingsCheck);
         M("updates.checkDaily", UpdateCheckDailyCheck); M("updates.dontRemind", UpdateDontRemindCheck);
@@ -2406,7 +2409,7 @@ public partial class SettingsWindow : Window
         M("performance.interactivePanQuality", InteractivePanQualityCombo);
         M("performance.sequentialReads", SequentialReadCheck); M("performance.prefetch", PrefetchCheck); M("performance.backgroundRefinement", BackgroundRefinementCheck);
         M("performance.speedBoost", SpeedBoostCheck); M("performance.speedBoostTrayIcon", SpeedBoostTrayIconCombo); M("performance.startWithWindowsInBackground", StartWithWindowsInBackgroundCheck);
-        M("performance.purgeOnMinimize", PurgeCacheCheck); M("performance.thumbnailLanes", ThumbnailLanesCombo); M("performance.thumbnailPrepareFolder", ThumbnailPrepareFolderCheck); M("developer.startupDiagnostics", StartupDiagnosticsCheck); M("performance.prefetchDepth", PrefetchDepthBox);
+        M("performance.purgeOnMinimize", PurgeCacheCheck); M("performance.trimWhenIdle", TrimWhenIdleCheck); M("performance.thumbnailLanes", ThumbnailLanesCombo); M("performance.thumbnailPrepareFolder", ThumbnailPrepareFolderCheck); M("developer.startupDiagnostics", StartupDiagnosticsCheck); M("performance.prefetchDepth", PrefetchDepthBox);
         M("performance.prefetchSiblingFolders", PrefetchSiblingFoldersCheck); M("performance.prefetchSiblingFolderCount", PrefetchSiblingFolderCountBox);
         M("performance.cacheItems", CacheItemsBox); M("performance.compressedCacheMb", CompressedCacheMbBox); M("performance.decodedCacheMb", DecodedCacheMbBox); M("performance.rapidPreviewSize", RapidPreviewBox); M("performance.rapidBrowsePreviewSize", RapidBrowsePreviewBox); M("performance.progressiveColor", ProgressiveColorCheck);
         M("overlay.wholeAppAlwaysStart", WholeAppOverlayAlwaysStartCheck); M("overlay.wholeAppWindowedInteractions", WholeAppOverlayWindowedInteractionsCheck); M("overlay.wholeAppShowDragStrip", WholeAppOverlayShowDragStripCheck); M("overlay.wholeAppTopCentreGrip", WholeAppOverlayTopCentreGripCheck); M("overlay.wholeAppLockPosition", WholeAppOverlayLockPositionCheck);

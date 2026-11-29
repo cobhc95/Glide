@@ -42,7 +42,7 @@ public partial class MainWindow
         // Rate limit, skip hint and end-of-folder are read per navigation; the sort order is applied by
         // ApplyNavigationSortOrder and ApplyNavigationTypeFilter (always called before routing; they re-sort / rebuild the folder list and refresh counter and stats themselves).
         [SettingEffectOwner.Navigation] = new(Ids(
-            "navigation.rateLimitMs", "navigation.rateLimitInput", "navigation.rateLimitIndicator", "navigation.rateLimitIndicatorPosition",
+            "navigation.rateLimitMs", "navigation.holdDelay", "navigation.holdRamp", "navigation.rateLimitInput", "navigation.rateLimitIndicator", "navigation.rateLimitIndicatorPosition",
             "navigation.rateLimitWindowed", "navigation.rateLimitFullscreen", "navigation.rateLimitSlideshow", "navigation.skipHint",
             "navigation.endOfFolder", "navigation.sortOrder", "navigation.sortDescending",
             "navigation.fileTypeFilterMode", "navigation.fileTypeFilterExtensions"), ReadAtUse),

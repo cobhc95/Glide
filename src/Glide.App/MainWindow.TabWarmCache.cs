@@ -32,6 +32,18 @@ public partial class MainWindow
     /// <summary>Frames above this size (a full-resolution refine of a huge picture) are not kept per tab.</summary>
     internal const long WarmImageFrameMaxBytes = 64L * 1024 * 1024;
 
+    /// <summary>
+    /// 5.2.3 RAM: one byte budget for all warm image tab frames together (on top of the count limit). Over it, Manual-zoom
+    /// frames are first reduced to the fit size, then whole tabs are evicted least recently used first (the tab just left last).
+    /// </summary>
+    internal const long WarmImageTabsBudgetBytes = 120L * 1024 * 1024;
+
+    private static long WarmImageTabBytes(WarmImageTab tab) =>
+        (long)tab.Bitmap.PixelSize.Width * tab.Bitmap.PixelSize.Height * 4;
+
+    /// <summary>Background fit-size shrinks that have not finished; the byte-budget eviction waits for them.</summary>
+    private int _warmShrinksPending;
+
     private sealed record WarmImageTab(
         string Path, Bitmap Bitmap, int SourceWidth, int SourceHeight, string[] FolderPaths,
         ViewerViewSnapshot View, bool IsPreview, double DecodeMs, string DecodeRoute, long FileSize);
@@ -44,7 +56,7 @@ public partial class MainWindow
     private Guid _shownTabId;
 
     private TabWarmCache<WarmImageTab> WarmImageTabs =>
-        _warmImageTabs ??= new TabWarmCache<WarmImageTab>(WarmImageTabCapacity, entry => _loader.ReleaseBitmap(entry.Bitmap));
+        _warmImageTabs ??= new TabWarmCache<WarmImageTab>(WarmImageTabCapacity, entry => _loader.ReleaseBitmap(entry.Bitmap), WarmImageTabBytes);
 
     /// <summary>Called at the start of every activation: keeps the state of the tab that is being left.</summary>
     private void CaptureLeavingTabForWarmSwitch(Guid activatingId)
@@ -127,6 +139,26 @@ public partial class MainWindow
             _navigator.Paths.ToArray(), view, _currentFrameIsPreview, _currentDecodeMs, _currentDecodeRoute, _currentFileSize),
             (older, newer) => ReferenceEquals(older.Bitmap, newer.Bitmap));
         if (!string.Equals(view.Mode, "Manual", StringComparison.OrdinalIgnoreCase)) ShrinkWarmImageFrameLater(image.Id, bitmap);
+        EnforceWarmImageByteBudget();
+    }
+
+    /// <summary>
+    /// Over the byte budget: Manual-zoom tabs (never shrunk otherwise) get their frame reduced to the fit size like any other
+    /// tab; once no shrink is pending and it is still over, whole tabs go least recently used first. A reduced frame is a
+    /// preview on the "prepared-reduced" route, so when the tab is shown again the warm_tab guard refines it to full detail
+    /// for the restored manual zoom.
+    /// </summary>
+    private void EnforceWarmImageByteBudget()
+    {
+        if (_warmImageTabs is not { } tabs || tabs.TotalBytes <= WarmImageTabsBudgetBytes) return;
+        if (_warmShrinksPending > 0) return; // re-run when the last pending shrink lands
+        foreach (var (id, warm) in tabs.EntriesLeastRecentFirst().ToList())
+        {
+            if (string.Equals(warm.View.Mode, "Manual", StringComparison.OrdinalIgnoreCase) &&
+                !(warm.IsPreview && warm.DecodeRoute == DisplayFrameSufficiency.ReducedFrameRoute))
+                ShrinkWarmImageFrameLater(id, warm.Bitmap);
+        }
+        if (_warmShrinksPending == 0) tabs.TrimToByteBudget(WarmImageTabsBudgetBytes);
     }
 
     /// <summary>
@@ -140,6 +172,7 @@ public partial class MainWindow
         var (boxWidth, boxHeight) = PhysicalViewportForDecode();
         var target = FrameMemoryBudget.ShrinkTarget(bitmap.PixelSize.Width, bitmap.PixelSize.Height, boxWidth, boxHeight);
         if (target.Width <= 0) return;
+        _warmShrinksPending++;
         _loader.AddLease(bitmap); // alive while it is read; released below
         _ = Task.Run(() =>
         {
@@ -152,17 +185,22 @@ public partial class MainWindow
                 {
                     if (scaled is null) return;
                     if (_warmImageTabs is null || !_warmImageTabs.Contains(tabId) || _shownTabId == tabId ||
-                        !_warmImageTabs.TryGet(tabId, out var warm) || !ReferenceEquals(warm.Bitmap, bitmap))
+                        !_warmImageTabs.TryPeek(tabId, out var warm) || !ReferenceEquals(warm.Bitmap, bitmap))
                     {
                         scaled.Dispose();
                         return;
                     }
                     // The warm cache's own lease on the reduced copy (released by its eviction, like any warm frame).
                     _loader.AddLease(scaled);
-                    _warmImageTabs.Put(tabId, warm with { Bitmap = scaled, IsPreview = true, DecodeRoute = DisplayFrameSufficiency.ReducedFrameRoute });
+                    // Replace in place: the evicted callback releases the old full frame's cache lease; recency is kept.
+                    _warmImageTabs.Replace(tabId, warm with { Bitmap = scaled, IsPreview = true, DecodeRoute = DisplayFrameSufficiency.ReducedFrameRoute });
                     if (GlidePerformanceTrace.Enabled) GlidePerformanceTrace.Mark("tab_warm_frame_shrunk", $"{target.Width}x{target.Height}");
                 }
-                finally { _loader.ReleaseBitmap(bitmap); }
+                finally
+                {
+                    _loader.ReleaseBitmap(bitmap);
+                    if (--_warmShrinksPending == 0) EnforceWarmImageByteBudget();
+                }
             }, DispatcherPriority.Background);
         });
     }

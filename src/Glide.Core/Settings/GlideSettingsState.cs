@@ -37,6 +37,11 @@ public sealed record GlideSettingsState
     // Optional navigation-rate limiter. 0 ms means unlimited. 120 ms since 5.0.6 (was 80): laptop keyboards often bounce,
     // so one press could skip several pictures; schema 14 moves an untouched 80 to 120 once.
     public int NavigationRateLimitMs { get; set; } = 120;
+    // navigation.holdDelay (5.2.3): how long a next / previous key is held before Glide's own held browsing starts.
+    // "Automatic" learns it from the length of this keyboard's taps; "200 ms" .. "500 ms" pin it.
+    public string NavigationHoldDelay { get; set; } = "Automatic";
+    // navigation.holdRamp (5.2.3): held browsing eases from about 4 pictures a second up to full speed over the first second.
+    public bool NavigationHoldRamp { get; set; } = true;
     // Mouse only, Keyboard only, or Both.
     public string NavigationRateLimitInput { get; set; } = "Both";
     public bool NavigationRateLimitShowIndicator { get; set; } = true;
@@ -330,6 +335,7 @@ public sealed record GlideSettingsState
     public bool PredictivePrefetch { get; set; } = true;
     public bool BackgroundRefinement { get; set; } = true;
     public bool PurgeCacheOnMinimize { get; set; }
+    public bool TrimWhenIdle { get; set; } = true;
     /// <summary>5.2.0: Explorer thumbnail decode lanes, "Automatic" or a number (Settings: performance.thumbnailLanes).</summary>
     public string ThumbnailLanes { get; set; } = "Automatic";
     /// <summary>5.2.0: prepare the whole folder's thumbnails in the background (Settings: performance.thumbnailPrepareFolder).</summary>

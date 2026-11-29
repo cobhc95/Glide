@@ -20,6 +20,8 @@ public partial class MainWindow
         try
         {
             var released = _loader.TrimForBackground();
+            _browserThumbnails.MemoryCache?.Clear(); // 5.2.3: the disk cache serves the tiles again after restore
+            Glide.App.Services.GpuResourceBudget.RequestPurge();
             _trimmedForBackground = true;
             Dispatcher.UIThread.Post(() =>
             {

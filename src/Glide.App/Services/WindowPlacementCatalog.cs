@@ -21,6 +21,7 @@ public static class WindowPlacementCatalog
         new("titlebar-customizer", "Customize title-bar buttons (TitleBarCustomizerWindow)", WindowPlacementMode.SizeAndPosition, "Settings/TitleBarCustomizerWindow.cs"),
         new("statusbar-customizer", "Customize status-bar buttons (StatusBarCustomizerWindow)", WindowPlacementMode.SizeAndPosition, "Settings/StatusBarCustomizerWindow.cs"),
         new("diagnostics-results", "Glide Diagnostics results", WindowPlacementMode.SizeAndPosition, "Settings/SettingsWindow.Diagnostics.cs"),
+        new("memory-report", "Memory report (Settings > Diagnostics)", WindowPlacementMode.SizeAndPosition, "Settings/SettingsWindow.Diagnostics.cs"),
         new("settings-discard-confirm", "Discard Settings changes? (content-sized height)", WindowPlacementMode.PositionOnly, "Settings/SettingsWindow.axaml.cs"),
         new("reset-confirm", "Reset Glide confirmation (ResetConfirmWindow)", WindowPlacementMode.PositionOnly, "Settings/ResetDialogs.cs"),
         new("reset-result", "Reset Glide report (ResetResultWindow)", WindowPlacementMode.PositionOnly, "Settings/ResetDialogs.cs"),

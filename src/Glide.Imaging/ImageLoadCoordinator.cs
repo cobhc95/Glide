@@ -103,6 +103,9 @@ public sealed class ImageLoadCoordinator : IDisposable
     private readonly SemaphoreSlim _foregroundGate = new(ImagePerformanceGovernor.Current.ForegroundDecodeLanes, ImagePerformanceGovernor.Current.ForegroundDecodeLanes);
     private readonly SemaphoreSlim _refinementGate = new(1, 1);
     private readonly SemaphoreSlim _speculativeGate = new(ImagePerformanceGovernor.SpeculativeDecodeLanes, ImagePerformanceGovernor.SpeculativeDecodeLanes);
+    /// <summary>At most 2 speculative FULL-size decodes at once (each is 100 MB+ of native memory in flight); fit-size decodes keep the wider gate. Foreground decodes never wait on it.</summary>
+    private readonly SemaphoreSlim _speculativeFullGate = new(MaxConcurrentSpeculativeFullDecodes, MaxConcurrentSpeculativeFullDecodes);
+    internal const int MaxConcurrentSpeculativeFullDecodes = 2;
     private readonly SemaphoreSlim _compressedWarmGate = new(ImagePerformanceGovernor.Current.CompressedWarmLanes, ImagePerformanceGovernor.Current.CompressedWarmLanes);
     private CancellationTokenSource _prefetchCts = new();
     private long _generation;
@@ -118,7 +121,7 @@ public sealed class ImageLoadCoordinator : IDisposable
     private CancellationTokenSource _activitySettleCts = new();
 
     private sealed record CompressedEntry(NativeCompressedBuffer Buffer, FileIdentity Identity, LinkedListNode<string> Node);
-    private sealed record PreparedEntry(Bitmap Bitmap, bool IsFull, ImageDimensions Source, FileIdentity Identity, long EstimatedBytes, LinkedListNode<string> Node, bool DetailComplete = true);
+    private sealed record PreparedEntry(Bitmap Bitmap, bool IsFull, ImageDimensions Source, FileIdentity Identity, long EstimatedBytes, LinkedListNode<string> Node, bool DetailComplete = true, bool IsFar = false);
     private readonly record struct FileIdentity(long Length, long LastWriteTicksUtc);
 
     // Deterministic bitmap lifetime (replaces the old "skip disposal and leave it to the GC" path).
@@ -193,6 +196,28 @@ public sealed class ImageLoadCoordinator : IDisposable
 
     /// <summary>Bitmaps evicted from the cache while still presented, awaiting their final release.</summary>
     public int RetiredBitmapCount { get { lock (_cacheGate) return _retired.Count; } }
+
+    /// <summary>Memory-report snapshot of the caches: one short pass under the cache lock (no allocation beyond the result).</summary>
+    public ImageMemoryStats GetMemoryStats()
+    {
+        var policy = Policy;
+        var (compressedItems, compressedMb) = EffectiveCompressedLimits();
+        lock (_cacheGate)
+        {
+            var limit = MemoryAwareBudgets.ReducedFrameLimit(Glide.Core.Settings.FrameMemoryBudget.NeighbourFrameLimit(policy.PrefetchDepth, _lastPrefetchDirection), MemoryPressure);
+            int full = 0, reduced = 0;
+            long fullBytes = 0, reducedBytes = 0;
+            foreach (var entry in _prepared.Values)
+            {
+                if (entry.IsFull) { full++; fullBytes += entry.EstimatedBytes; }
+                else { reduced++; reducedBytes += entry.EstimatedBytes; }
+            }
+            return new ImageMemoryStats(full, fullBytes, reduced, reducedBytes,
+                EffectiveDecodedBudgetBytes(policy), limit,
+                _compressed.Count, _compressedBytes, compressedItems, compressedMb * 1024L * 1024L,
+                _retired.Count, _leases.Count, MemoryPressure);
+        }
+    }
 
     private void LeaseLocked(Bitmap bitmap) => _leases[bitmap] = _leases.TryGetValue(bitmap, out var count) ? count + 1 : 1;
 
@@ -578,7 +603,7 @@ public sealed class ImageLoadCoordinator : IDisposable
             if ((long)prepared.Bitmap.PixelSize.Width * prepared.Bitmap.PixelSize.Height <=
                 (long)firstFrame.Bitmap.PixelSize.Width * firstFrame.Bitmap.PixelSize.Height)
             { return null; }
-            var preparedBudget = Policy.DecodedCacheMegabytes * 1024L * 1024L;
+            var preparedBudget = EffectiveDecodedBudgetBytes(Policy);
             var preparedBytes = EstimatedDecodedBytes(prepared.Bitmap.PixelSize.Width, prepared.Bitmap.PixelSize.Height);
             var firstBytes = EstimatedDecodedBytes(firstFrame.Bitmap.PixelSize.Width, firstFrame.Bitmap.PixelSize.Height);
             if (preparedBytes > Math.Max(0, preparedBudget - firstBytes))
@@ -599,7 +624,7 @@ public sealed class ImageLoadCoordinator : IDisposable
             {
                 var firstFrameBytes = (long)firstFrame.Bitmap.PixelSize.Width * firstFrame.Bitmap.PixelSize.Height * 4L;
                 var sourceBytes = EstimatedDecodedBytes(firstFrame.SourceWidth, firstFrame.SourceHeight);
-                var budgetBytes = policy.DecodedCacheMegabytes * 1024L * 1024L;
+                var budgetBytes = EffectiveDecodedBudgetBytes(policy);
                 var budgetAllowsFull = sourceBytes > 0 && sourceBytes <= budgetBytes - Math.Max(0, firstFrameBytes);
                 var full = plan.FullResolution && budgetAllowsFull;
                 if (GlidePerformanceTrace.Enabled && !plan.FullResolution)
@@ -677,7 +702,7 @@ public sealed class ImageLoadCoordinator : IDisposable
             return false;
 
         var estimate = EstimatedDecodedBytes(refined.Bitmap.PixelSize.Width, refined.Bitmap.PixelSize.Height);
-        var budget = Policy.DecodedCacheMegabytes * 1024L * 1024L;
+        var budget = EffectiveDecodedBudgetBytes(Policy);
         if (estimate <= 0 || estimate > budget || !TryIdentity(refined.Path, out var identity)) return false;
 
         lock (_cacheGate)
@@ -721,7 +746,7 @@ public sealed class ImageLoadCoordinator : IDisposable
             epoch = ++_cacheEpoch;
         }
         if (!policy.PredictivePrefetch || policy.PrefetchDepth <= 0 || paths.Count < 2) return;
-        var plan = BuildNeighbourPlan(paths, currentIndex, direction, policy.PrefetchDepth);
+        IReadOnlyList<NeighbourPlanEntry> plan;
 
         // A jump outside the previous neighbourhood (random access, Home/End, a far thumbnail click)
         // makes most of the old speculation useless and the next move unpredictable: prepare the new
@@ -735,10 +760,16 @@ public sealed class ImageLoadCoordinator : IDisposable
             _lastPrefetchCount = paths.Count;
             _lastPrefetchIndex = currentIndex;
             if (jumped) lanes = 1;
+            // A jump has no travel direction yet: the window is symmetric until the next step sets one.
+            var windowDirection = jumped ? 0 : Math.Sign(direction);
+            _lastPrefetchDirection = windowDirection;
+            plan = BuildTieredNeighbourPlan(paths, currentIndex, windowDirection, policy.PrefetchDepth);
+            _windowPaths.Clear();
+            foreach (var entry in plan) _windowPaths.Add(entry.Path);
             // Keep the nearest neighbours resident: far speculation must never evict the image the
             // user is most likely to open next (LRU order alone did, once every neighbour was touched).
             _protectedNeighbours.Clear();
-            foreach (var path in plan.Take(Math.Max(2, PrefetchDecodeLanes))) _protectedNeighbours.Add(path);
+            foreach (var entry in plan.Take(Math.Max(2, PrefetchDecodeLanes))) _protectedNeighbours.Add(entry.Path);
         }
         _ = Task.Run(() => RunPrefetchAsync(plan, policy, epoch, lanes, cts.Token), CancellationToken.None);
     }
@@ -746,25 +777,37 @@ public sealed class ImageLoadCoordinator : IDisposable
     private IReadOnlyList<string>? _lastPrefetchList;
     private int _lastPrefetchCount;
     private int _lastPrefetchIndex = -1;
+    private int _lastPrefetchDirection;
+    private readonly HashSet<string> _windowPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _protectedNeighbours = new(StringComparer.OrdinalIgnoreCase);
 
-    public static IReadOnlyList<string> BuildNeighbourPlan(IReadOnlyList<string> paths, int currentIndex, int direction, int depth)
+    public static IReadOnlyList<string> BuildNeighbourPlan(IReadOnlyList<string> paths, int currentIndex, int direction, int depth) =>
+        BuildTieredNeighbourPlan(paths, currentIndex, direction, depth).Select(e => e.Path).ToArray();
+
+    /// <summary>A planned neighbour: its path, its distance in steps from the current image, and its size tier (FrameMemoryBudget.TierForStep).</summary>
+    internal readonly record struct NeighbourPlanEntry(string Path, int Step, Glide.Core.Settings.NeighbourTier Tier);
+
+    internal static IReadOnlyList<NeighbourPlanEntry> BuildTieredNeighbourPlan(IReadOnlyList<string> paths, int currentIndex, int direction, int depth)
     {
-        var result = new List<string>(Math.Max(0, depth) * 2);
+        var result = new List<NeighbourPlanEntry>(Math.Max(0, depth) * 2);
         if (paths.Count == 0 || currentIndex < 0 || currentIndex >= paths.Count) return result;
         depth = Math.Clamp(depth, 0, 30);
-        for (var step = 1; step <= depth; step++)
+        // Direction-weighted window (FrameMemoryBudget.PrefetchWindow): long ahead, short behind; nearest of each side first.
+        var (ahead, behind) = depth == 0 ? (0, 0) : Glide.Core.Settings.FrameMemoryBudget.PrefetchWindow(depth, Math.Sign(direction));
+        var sign = direction < 0 ? -1 : 1;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var step = 1; step <= Math.Max(ahead, behind); step++)
         {
-            var first = direction < 0 ? currentIndex - step : currentIndex + step;
-            var second = direction < 0 ? currentIndex + step : currentIndex - step;
-            if (direction == 0) { first = currentIndex + step; second = currentIndex - step; }
-            if (first >= 0 && first < paths.Count) result.Add(paths[first]);
-            if (second >= 0 && second < paths.Count) result.Add(paths[second]);
+            var tier = Glide.Core.Settings.FrameMemoryBudget.TierForStep(step);
+            var first = currentIndex + sign * step;
+            var second = currentIndex - sign * step;
+            if (step <= ahead && first >= 0 && first < paths.Count && seen.Add(paths[first])) result.Add(new NeighbourPlanEntry(paths[first], step, tier));
+            if (step <= behind && second >= 0 && second < paths.Count && seen.Add(paths[second])) result.Add(new NeighbourPlanEntry(paths[second], step, tier));
         }
-        return result.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        return result;
     }
 
-    private async Task RunPrefetchAsync(IReadOnlyList<string> plan, ImagePerformancePolicy policy, long epoch, int maxLanes, CancellationToken token)
+    private async Task RunPrefetchAsync(IReadOnlyList<NeighbourPlanEntry> plan, ImagePerformancePolicy policy, long epoch, int maxLanes, CancellationToken token)
     {
         try
         {
@@ -778,13 +821,15 @@ public sealed class ImageLoadCoordinator : IDisposable
             var fullRemaining = policy.FullNeighbourPredecodeCount;
             var nearest = new Task<bool>[lanes];
             for (var i = 0; i < lanes; i++)
-                nearest[i] = PrepareOneAsync(plan[i], policy, epoch, allowFull: i < fullRemaining, token);
+                nearest[i] = PrepareOneAsync(plan[i].Path, policy, epoch, allowFull: i < fullRemaining, token, plan[i].Tier);
             await Task.WhenAll(nearest).ConfigureAwait(false);
             if (lanes >= plan.Count) return;
 
             token.ThrowIfCancellationRequested();
             var warm = new List<Task>(plan.Count - lanes);
-            for (var i = lanes; i < plan.Count; i++) warm.Add(WarmOneAsync(plan[i], epoch, token));
+            // Warm no more files than the effective compressed cache can hold (the nearest ones), or the far ones evict the near ones.
+            var warmEnd = Math.Min(plan.Count, Math.Max(lanes, EffectiveCompressedLimits().Items));
+            for (var i = lanes; i < warmEnd; i++) warm.Add(WarmOneAsync(plan[i].Path, epoch, token));
             await Task.WhenAll(warm).ConfigureAwait(false);
 
             var next = lanes - 1;
@@ -798,7 +843,7 @@ public sealed class ImageLoadCoordinator : IDisposable
                         token.ThrowIfCancellationRequested();
                         var index = Interlocked.Increment(ref next);
                         if (index >= plan.Count) return;
-                        await PrepareOneAsync(plan[index], policy, epoch, allowFull: false, token).ConfigureAwait(false);
+                        await PrepareOneAsync(plan[index].Path, policy, epoch, allowFull: false, token, plan[index].Tier).ConfigureAwait(false);
                     }
                 }, token);
             }
@@ -811,18 +856,27 @@ public sealed class ImageLoadCoordinator : IDisposable
         catch { /* speculative work is never allowed to break viewing */ }
     }
 
-    private async Task<bool> PrepareOneAsync(string path, ImagePerformancePolicy policy, long epoch, bool allowFull, CancellationToken token)
+    /// <summary>
+    /// Prepares one neighbour. Tier Far (5.2.3 audit #12) targets half of the fit box and is never escalated to a full
+    /// decode; a Near request for a path that only holds a Far frame re-prepares it at fit size (the new frame replaces
+    /// the cache entry through the normal add path).
+    /// </summary>
+    private async Task<bool> PrepareOneAsync(string path, ImagePerformancePolicy policy, long epoch, bool allowFull, CancellationToken token,
+        Glide.Core.Settings.NeighbourTier tier = Glide.Core.Settings.NeighbourTier.Near)
     {
+        var far = tier == Glide.Core.Settings.NeighbourTier.Far;
+        if (far) allowFull = false;
         if (epoch != Volatile.Read(ref _cacheEpoch)) return false;
         // Already presentation-ready: every navigation step re-plans the same neighbourhood, and the
         // old loop re-decoded all of it each time (up to 30 decodes per step at depth 15).
-        if (HasPrepared(path, out var preparedIsFull) && (preparedIsFull || !allowFull)) return preparedIsFull;
+        if (HasPrepared(path, out var preparedIsFull, out var preparedIsFar) && PreparedSatisfies(preparedIsFull, preparedIsFar)) return preparedIsFull;
+        bool PreparedSatisfies(bool isFull, bool isFar) => (isFull || !allowFull) && (far || !isFar || isFull);
         await _speculativeGate.WaitAsync(token).ConfigureAwait(false);
         var inflight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_cacheGate) _inflightPrepares[path] = inflight.Task;
         try
         {
-            if (HasPrepared(path, out preparedIsFull) && (preparedIsFull || !allowFull)) return preparedIsFull;
+            if (HasPrepared(path, out preparedIsFull, out preparedIsFar) && PreparedSatisfies(preparedIsFull, preparedIsFar)) return preparedIsFull;
             // Use one open stream for both the bounded header probe and decode, exactly as the
             // foreground path does. This removes a redundant open/read from the highest-value
             // neighbour-preparation path.
@@ -831,21 +885,24 @@ public sealed class ImageLoadCoordinator : IDisposable
             {
                 var source = await ProbeDimensionsAsync(path, stream, token).ConfigureAwait(false);
                 if (!source.IsValid || IsDecompressionBomb(source)) return false;
-                var wantFull = allowFull && EstimatedDecodedBytes(source.Width, source.Height) <= policy.DecodedCacheMegabytes * 1024L * 1024L / 2 &&
+                var prepareBox = policy.PrefetchBox();
+                if (far) prepareBox = Glide.Core.Settings.FrameMemoryBudget.TierBox(tier, prepareBox.Width, prepareBox.Height);
+                var wantFull = allowFull && EstimatedDecodedBytes(source.Width, source.Height) <= EffectiveDecodedBudgetBytes(policy) / 2 &&
                     DecodeMemoryGuard.FitsAvailableMemory(source);
                 Bitmap bitmap;
                 var isFull = false;
                 var isStagedPreview = false;
-                if (wantFull || ((!policy.DecoderScaledFirstFrame || !RequiresPreview(source, policy)) && DecodeMemoryGuard.FitsAvailableMemory(source)))
+                var needsReducedFrame = far ? source.IsValid && (source.Width > prepareBox.Width || source.Height > prepareBox.Height) : RequiresPreview(source, policy);
+                if (wantFull || ((!policy.DecoderScaledFirstFrame || !needsReducedFrame) && DecodeMemoryGuard.FitsAvailableMemory(source)))
                 {
-                    bitmap = await _backend.DecodeFullAsync(stream, path, token).ConfigureAwait(false);
+                    bitmap = await DecodeSpeculativeFullAsync(stream, path, token).ConfigureAwait(false);
                     isFull = true;
                 }
                 else
                 {
                     // Same decoder-native 2-D box route as the foreground first view (the longest-side route
                     // treats the size as a ceiling and picked a 1/8 JPEG DCT scale, so neighbours looked soft).
-                    var box = policy.PrefetchBox();
+                    var box = prepareBox;
                     var direct = _backend is IPathOptimizedImageDecoderBackend pathBackend && pathBackend.SupportsPathPreview(path)
                         ? await pathBackend.TryDecodePreviewFromPathAsync(path, source, box.Width, box.Height, policy.ProgressiveColorFirstPreview, token).ConfigureAwait(false)
                         : null;
@@ -854,17 +911,18 @@ public sealed class ImageLoadCoordinator : IDisposable
                     var stagedDetail = Glide.Core.Settings.DisplayFrameSufficiency.IsDetailIncompleteRoute(direct?.Route);
                     // Never keep a neighbour smaller than the physical fit box: a progressive/MPF/WIC scaled
                     // decode can return 1/2 or 1/4 of it, and that frame was then shown stretched at Fit.
-                    if ((stagedDetail || Glide.Core.Settings.DisplayFrameSufficiency.PrefetchFrameTooSmall(bitmap.PixelSize.Width, bitmap.PixelSize.Height,
+                    // A Far frame is intentionally below the fit box: it must never be escalated to a full decode (that would defeat the tier).
+                    if (!far && (stagedDetail || Glide.Core.Settings.DisplayFrameSufficiency.PrefetchFrameTooSmall(bitmap.PixelSize.Width, bitmap.PixelSize.Height,
                             source.Width, source.Height, box.Width, box.Height)) &&
                         stream.CanSeek && DecodeMemoryGuard.FitsAvailableMemory(source) &&
-                        EstimatedDecodedBytes(source.Width, source.Height) <= policy.DecodedCacheMegabytes * 1024L * 1024L / 2)
+                        EstimatedDecodedBytes(source.Width, source.Height) <= EffectiveDecodedBudgetBytes(policy) / 2)
                     {
                         if (GlidePerformanceTrace.Enabled)
                             GlidePerformanceTrace.Mark("prefetch_scaled_too_small_full", $"frame={bitmap.PixelSize.Width}x{bitmap.PixelSize.Height};box={box.Width}x{box.Height}");
                         DisposeBitmap(bitmap);
                         token.ThrowIfCancellationRequested();
                         stream.Position = 0;
-                        bitmap = await _backend.DecodeFullAsync(stream, path, token).ConfigureAwait(false);
+                        bitmap = await DecodeSpeculativeFullAsync(stream, path, token).ConfigureAwait(false);
                         isFull = true;
                         stagedDetail = false;
                     }
@@ -875,7 +933,7 @@ public sealed class ImageLoadCoordinator : IDisposable
                 // Some WIC codecs (PNG) answer a bounded request at source size; record what was
                 // actually produced so a source-resolution frame is never treated as a preview.
                 isFull |= !isStagedPreview && bitmap.PixelSize.Width >= source.Width && bitmap.PixelSize.Height >= source.Height;
-                AddPrepared(path, bitmap, isFull, source, epoch, detailComplete: !isStagedPreview);
+                AddPrepared(path, bitmap, isFull, source, epoch, detailComplete: !isStagedPreview, isFar: far && !isFull);
                 return wantFull && isFull;
             }
         }
@@ -891,6 +949,13 @@ public sealed class ImageLoadCoordinator : IDisposable
             inflight.TrySetResult();
             _speculativeGate.Release();
         }
+    }
+
+    private async Task<Bitmap> DecodeSpeculativeFullAsync(Stream stream, string path, CancellationToken token)
+    {
+        await _speculativeFullGate.WaitAsync(token).ConfigureAwait(false);
+        try { return await _backend.DecodeFullAsync(stream, path, token).ConfigureAwait(false); }
+        finally { _speculativeFullGate.Release(); }
     }
 
     public async Task WarmAsync(IEnumerable<string> paths, CancellationToken cancellationToken = default)
@@ -928,7 +993,7 @@ public sealed class ImageLoadCoordinator : IDisposable
         {
             if (!TryIdentity(path, out var before) || before.Length <= 0) return;
             var policy = Policy;
-            var readLimit = GetCachedMaxSpeculativeCompressedFileBytes(policy);
+            var readLimit = GetCachedMaxSpeculativeCompressedFileBytes(policy with { CompressedCacheMegabytes = EffectiveCompressedLimits().Megabytes });
             if (before.Length > readLimit)
             {
                 if (GlidePerformanceTrace.Enabled) GlidePerformanceTrace.Mark("compressed_cache_skip_large", $"bytes={before.Length};limit={readLimit}");
@@ -1023,7 +1088,7 @@ public sealed class ImageLoadCoordinator : IDisposable
         // milliseconds, the full frame follows through the refinement.
         if (NativeImageDecoder.IsTiffPath(path) && NativeImageDecoder.TiffReducedLevelCovers(path, policy.PreviewMaxWidth, policy.PreviewMaxHeight)) return false;
         var bytes = EstimatedDecodedBytes(source.Width, source.Height);
-        var limit = Math.Min(policy.DecodedCacheMegabytes * 1024L * 1024L / 2, MaxDirectFullRefinementBytes);
+        var limit = Math.Min(MemoryAwareBudgets.DecodedBytes(policy.DecodedCacheMegabytes, MemoryAwareBudgets.TotalPhysicalBytes, false) / 2, MaxDirectFullRefinementBytes);
         return bytes > 0 && bytes <= limit;
     }
 
@@ -1151,6 +1216,45 @@ public sealed class ImageLoadCoordinator : IDisposable
         }
     }
 
+    /// <summary>
+    /// 5.2.3 RAM (audit #5), softer than <see cref="TrimForBackground"/> (the window is idle, still visible): keeps the
+    /// current image's frame and the frames of <paramref name="keepNeighbours"/> (the caller passes the 2 nearest images on
+    /// each side), drops every other decoded frame and all compressed file bytes except the current image's. Leased frames
+    /// (on screen, warm tabs) are retired, never disposed under their owner. Returns the bytes released (decoded + compressed).
+    /// </summary>
+    public long TrimForIdle(IReadOnlyCollection<string> keepNeighbours)
+    {
+        lock (_cacheGate)
+        {
+            _cacheEpoch++;
+            _prefetchCts.Cancel();
+            long released = 0;
+            foreach (var path in _compressed.Keys.ToList())
+            {
+                if (string.Equals(path, _currentActivePath, StringComparison.OrdinalIgnoreCase)) continue;
+                var entry = _compressed[path];
+                released += entry.Buffer.Length;
+                RemoveCompressedLocked(path, entry);
+            }
+            var before = _preparedBytes;
+            foreach (var path in _prepared.Keys.ToList())
+            {
+                if (string.Equals(path, _currentActivePath, StringComparison.OrdinalIgnoreCase)) continue;
+                var entry = _prepared[path];
+                if (IsKept(path, keepNeighbours)) continue;
+                RemovePreparedLocked(path, entry, dispose: true);
+            }
+            _protectedNeighbours.Clear();
+            return released + (before - _preparedBytes);
+        }
+    }
+
+    private static bool IsKept(string path, IReadOnlyCollection<string> keep)
+    {
+        foreach (var kept in keep) if (string.Equals(kept, path, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
     public void InvalidatePending() => Interlocked.Increment(ref _generation);
 
     /// <summary>Evicts cached compressed/decoded data for one source path so an explicit user refresh
@@ -1159,6 +1263,13 @@ public sealed class ImageLoadCoordinator : IDisposable
     {
         if (string.IsNullOrWhiteSpace(path)) return;
         InvalidateCachedPath(Path.GetFullPath(path));
+    }
+
+    /// <summary>Test seam: size and kind of the cached decoded frame of <paramref name="path"/> (no lease), null when absent.</summary>
+    internal (int Width, int Height, bool IsFull, bool IsFar)? PeekPreparedForTests(string path)
+    {
+        lock (_cacheGate)
+            return _prepared.TryGetValue(path, out var e) ? (e.Bitmap.PixelSize.Width, e.Bitmap.PixelSize.Height, e.IsFull, e.IsFar) : null;
     }
 
     public ImageCacheSnapshot GetCacheSnapshot()
@@ -1182,7 +1293,7 @@ public sealed class ImageLoadCoordinator : IDisposable
 
     private bool AddCompressed(string path, NativeCompressedBuffer buffer, FileIdentity identity, long epoch)
     {
-        var budget = Policy.CompressedCacheMegabytes * 1024L * 1024L;
+        var budget = EffectiveCompressedLimits().Megabytes * 1024L * 1024L;
         if (buffer.Length > GetCachedMaxSpeculativeCompressedFileBytes(Policy) || buffer.Length > budget || buffer.Length != identity.Length) return false;
         lock (_cacheGate)
         {
@@ -1215,13 +1326,18 @@ public sealed class ImageLoadCoordinator : IDisposable
     }
 
     /// <summary>True when a prepared frame exists for <paramref name="path"/> (full or preview), without leasing it.</summary>
-    private bool HasPrepared(string path, out bool isFull)
+    private bool HasPrepared(string path, out bool isFull) => HasPrepared(path, out isFull, out _);
+
+    /// <summary>HasPrepared that also reports a Far-tier (half fit box) frame.</summary>
+    private bool HasPrepared(string path, out bool isFull, out bool isFar)
     {
         isFull = false;
+        isFar = false;
         lock (_cacheGate)
         {
             if (!_prepared.TryGetValue(path, out var entry)) return false;
             isFull = entry.IsFull;
+            isFar = entry.IsFar;
             // Keep a still-relevant neighbour warm in the LRU.
             _preparedLru.Remove(entry.Node);
             _preparedLru.AddFirst(entry.Node);
@@ -1255,10 +1371,10 @@ public sealed class ImageLoadCoordinator : IDisposable
     /// cache rejected it (e.g. a 100 MP full frame over a 256 MB budget), i.e. a use-after-dispose.
     /// When <paramref name="lease"/> is true an admitted bitmap also receives one presentation lease.
     /// </summary>
-    internal bool TryAddPrepared(string path, Bitmap bitmap, bool isFull, ImageDimensions source, long epoch = -1, bool lease = false, bool detailComplete = true)
+    internal bool TryAddPrepared(string path, Bitmap bitmap, bool isFull, ImageDimensions source, long epoch = -1, bool lease = false, bool detailComplete = true, bool isFar = false)
     {
         var estimate = EstimatedDecodedBytes(bitmap.PixelSize.Width, bitmap.PixelSize.Height);
-        var budget = Policy.DecodedCacheMegabytes * 1024L * 1024L;
+        var budget = EffectiveDecodedBudgetBytes(Policy);
         if (estimate <= 0 || estimate > budget) return false;
         if (!TryIdentity(path, out var identity)) return false;
         lock (_cacheGate)
@@ -1268,12 +1384,14 @@ public sealed class ImageLoadCoordinator : IDisposable
             {
                 if (ReferenceEquals(old.Bitmap, bitmap)) { if (lease) LeaseLocked(bitmap); return true; }
                 if (old.IsFull && !isFull) return false;
+                // A Far (half fit box) frame never replaces any cached frame; only a fit-size frame replaces a Far one.
+                if (isFar) return false;
                 // A staged (detail-incomplete) frame never replaces a detail-complete one of the same path.
                 if (old.DetailComplete && !detailComplete) return false;
                 RemovePreparedLocked(path, old, dispose: true);
             }
             var node = _preparedLru.AddFirst(path);
-            _prepared[path] = new PreparedEntry(bitmap, isFull && detailComplete, source, identity, estimate, node, detailComplete);
+            _prepared[path] = new PreparedEntry(bitmap, isFull && detailComplete, source, identity, estimate, node, detailComplete, isFar && !isFull);
             _preparedBytes += estimate;
             if (lease) LeaseLocked(bitmap);
             TrimPreparedLocked();
@@ -1290,9 +1408,9 @@ public sealed class ImageLoadCoordinator : IDisposable
     }
 
     /// <summary>Compatibility wrapper for speculative callers: a rejected bitmap is disposed.</summary>
-    internal void AddPrepared(string path, Bitmap bitmap, bool isFull, ImageDimensions source, long epoch = -1, bool detailComplete = true)
+    internal void AddPrepared(string path, Bitmap bitmap, bool isFull, ImageDimensions source, long epoch = -1, bool detailComplete = true, bool isFar = false)
     {
-        if (!TryAddPrepared(path, bitmap, isFull, source, epoch, detailComplete: detailComplete)) DisposeBitmap(bitmap);
+        if (!TryAddPrepared(path, bitmap, isFull, source, epoch, detailComplete: detailComplete, isFar: isFar)) DisposeBitmap(bitmap);
     }
 
     private string? _currentActivePath;
@@ -1303,6 +1421,7 @@ public sealed class ImageLoadCoordinator : IDisposable
         {
             left = _currentActivePath;
             _currentActivePath = path;
+            _activeIsLocalFixed = CompressedCacheDriveCaps.IsLocalFixed(path);
         }
         if (left is not null && path is not null && !string.Equals(left, path, StringComparison.OrdinalIgnoreCase))
             ScheduleShrinkLeftFrame(left);
@@ -1413,10 +1532,40 @@ public sealed class ImageLoadCoordinator : IDisposable
     {
         lock (_cacheGate) { TrimCompressedLocked(); TrimPreparedLocked(); }
     }
+    /// <summary>The policy's compressed-cache limits, capped on a local fixed drive (the OS file cache is the second copy there).</summary>
+    private (int Items, int Megabytes) EffectiveCompressedLimits()
+    {
+        var policy = Policy;
+        bool localFixed;
+        lock (_cacheGate) localFixed = _activeIsLocalFixed;
+        var (items, megabytes) = CompressedCacheDriveCaps.Effective(policy.CompressedCacheItems, policy.CompressedCacheMegabytes, localFixed);
+        // 5.2.3 RAM (audit #6): at most 3% of physical RAM (halved while Windows is short of memory).
+        return (items, MemoryAwareBudgets.CompressedMegabytes(megabytes, MemoryAwareBudgets.TotalPhysicalBytes, MemoryPressure));
+    }
+    private bool _activeIsLocalFixed;
+
+    private int _memoryPressure;
+    /// <summary>True while Windows reports low memory (see <see cref="SetMemoryPressure"/>).</summary>
+    public bool MemoryPressure => Volatile.Read(ref _memoryPressure) != 0;
+
+    /// <summary>
+    /// 5.2.3 RAM (audit #6): while the system is short of memory the decoded and compressed budgets halve and only the 2 nearest
+    /// reduced frames per side are kept. Entering the state trims the caches to the smaller limits at once; clearing it lets
+    /// the next prefetch refill them.
+    /// </summary>
+    public void SetMemoryPressure(bool underPressure)
+    {
+        if (Interlocked.Exchange(ref _memoryPressure, underPressure ? 1 : 0) == (underPressure ? 1 : 0)) return;
+        if (underPressure) TrimCaches();
+    }
+
+    /// <summary>The decoded-cache byte budget in force: the setting capped at 12% of RAM (halved under memory pressure).</summary>
+    private long EffectiveDecodedBudgetBytes(ImagePerformancePolicy policy) =>
+        MemoryAwareBudgets.DecodedBytes(policy.DecodedCacheMegabytes, MemoryAwareBudgets.TotalPhysicalBytes, MemoryPressure);
     private void TrimCompressedLocked()
     {
-        var itemLimit = Policy.CompressedCacheItems;
-        var byteLimit = Policy.CompressedCacheMegabytes * 1024L * 1024L;
+        var (itemLimit, limitMb) = EffectiveCompressedLimits();
+        var byteLimit = limitMb * 1024L * 1024L;
         while ((_compressed.Count > itemLimit || _compressedBytes > byteLimit) && _compressedLru.Last is { } last)
         {
             if (_compressed.TryGetValue(last.Value, out var entry)) RemoveCompressedLocked(last.Value, entry);
@@ -1425,7 +1574,7 @@ public sealed class ImageLoadCoordinator : IDisposable
     }
     private void TrimPreparedLocked()
     {
-        var byteLimit = Policy.DecodedCacheMegabytes * 1024L * 1024L;
+        var byteLimit = EffectiveDecodedBudgetBytes(Policy);
         var node = _preparedLru.Last;
         while (_preparedBytes > byteLimit && node is not null)
         {
@@ -1447,26 +1596,32 @@ public sealed class ImageLoadCoordinator : IDisposable
 
     /// <summary>
     /// 5.1.1 RAM: the flat byte budget (256-999 MB) used to fill up with reduced frames of images far behind you. Keep
-    /// at most <see cref="Glide.Core.Settings.FrameMemoryBudget.NeighbourFrameLimit"/> reduced frames (the prefetch window
-    /// on both sides); full frames, the current image and the protected nearest neighbours are never evicted here.
+    /// at most <see cref="Glide.Core.Settings.FrameMemoryBudget.NeighbourFrameLimit(int, int)"/> reduced frames (the direction-weighted
+    /// prefetch window: long ahead, short behind); full frames, the current image and the protected nearest neighbours are never evicted here.
     /// </summary>
     private void TrimReducedFramesLocked()
     {
-        var limit = Glide.Core.Settings.FrameMemoryBudget.NeighbourFrameLimit(Policy.PrefetchDepth);
+        var limit = MemoryAwareBudgets.ReducedFrameLimit(Glide.Core.Settings.FrameMemoryBudget.NeighbourFrameLimit(Policy.PrefetchDepth, _lastPrefetchDirection), MemoryPressure);
         var reduced = 0;
         foreach (var entry in _prepared.Values) if (!entry.IsFull) reduced++;
-        var node = _preparedLru.Last;
-        while (reduced > limit && node is not null)
+        // Frames outside the current direction-weighted window (behind the travel direction, or left over from a jump) go
+        // first; then, if still over the limit, the least recently used of the window itself.
+        for (var pass = 0; pass < 2 && reduced > limit; pass++)
         {
-            var prev = node.Previous;
-            var path = node.Value;
-            if (!string.Equals(path, _currentActivePath, StringComparison.OrdinalIgnoreCase) && !_protectedNeighbours.Contains(path) &&
-                _prepared.TryGetValue(path, out var entry) && !entry.IsFull)
+            var node = _preparedLru.Last;
+            while (reduced > limit && node is not null)
             {
-                RemovePreparedLocked(path, entry, dispose: true);
-                reduced--;
+                var prev = node.Previous;
+                var path = node.Value;
+                if ((pass == 1 || !_windowPaths.Contains(path)) &&
+                    !string.Equals(path, _currentActivePath, StringComparison.OrdinalIgnoreCase) && !_protectedNeighbours.Contains(path) &&
+                    _prepared.TryGetValue(path, out var entry) && !entry.IsFull)
+                {
+                    RemovePreparedLocked(path, entry, dispose: true);
+                    reduced--;
+                }
+                node = prev;
             }
-            node = prev;
         }
     }
 
@@ -1535,7 +1690,7 @@ public sealed class ImageLoadCoordinator : IDisposable
         foreach (var bitmap in retired) DisposeBitmap(bitmap);
         _prefetchCts.Dispose();
         _activitySettleCts.Cancel(); _activitySettleCts.Dispose();
-        _foregroundGate.Dispose(); _refinementGate.Dispose(); _speculativeGate.Dispose(); _compressedWarmGate.Dispose();
+        _foregroundGate.Dispose(); _refinementGate.Dispose(); _speculativeGate.Dispose(); _speculativeFullGate.Dispose(); _compressedWarmGate.Dispose();
     }
 
     /// <summary>DetailComplete false: a staged progressive-JPEG level (full pixel count, DC-only detail); never final.</summary>
