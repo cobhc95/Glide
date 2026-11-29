@@ -1,0 +1,213 @@
+using Glide.Imaging;
+
+namespace Glide.Core.Tests;
+
+/// <summary>
+/// GitHub issue #7 ("Crashing"): a reporter's Glide ended every time its Explorer tab showed one folder of pictures and PDFs, on
+/// every start, without a line in crash.log. Pins the two layers of 5.2.4: the native exports survive a fault (access violation,
+/// divide by zero, C++ exception) instead of ending the process, and the decode journal turns a file that ended the process into a
+/// suspect (decoded alone next time) and then into a skipped file, so it cannot end Glide on every start. The journal of a "dead"
+/// process is simulated by copying a live journal under another process id.
+/// </summary>
+[Collection(AvaloniaHeadlessCollection.Name)]
+[Trait("Area", "Decode")]
+public sealed class DecodeCrashGuardTests : IDisposable
+{
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "glide-crash-guard-" + Guid.NewGuid().ToString("N"));
+    private readonly string _files;
+
+    public DecodeCrashGuardTests()
+    {
+        DecodeCrashGuard.ResetForTests();
+        _files = Path.Combine(_root, "files");
+        Directory.CreateDirectory(_files);
+    }
+
+    public void Dispose()
+    {
+        DecodeCrashGuard.ResetForTests();
+        TempDir.TryDelete(_root);
+    }
+
+    private string WriteFile(string name, string content = "picture")
+    {
+        var path = Path.Combine(_files, name);
+        File.WriteAllText(path, content);
+        return path;
+    }
+
+    private string Journal => Path.Combine(_root, $"{DecodeCrashGuard.JournalPrefix}{Environment.ProcessId}.bin");
+
+    /// <summary>Copies this process's journal as the journal of a process that no longer exists (what a crash leaves).</summary>
+    private void LeaveJournalOfEndedProcess()
+    {
+        byte[] bytes;
+        using (var stream = new FileStream(Journal, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            bytes = new byte[stream.Length];
+            stream.ReadExactly(bytes);
+        }
+        BitConverter.GetBytes(int.MaxValue - 7).CopyTo(bytes, 4); // a process id nobody has
+        File.WriteAllBytes(Path.Combine(_root, $"{DecodeCrashGuard.JournalPrefix}{int.MaxValue - 7}.bin"), bytes);
+    }
+
+    private void Restart()
+    {
+        DecodeCrashGuard.Shutdown();
+        DecodeCrashGuard.Initialize(_root, "test");
+    }
+
+    [Theory]
+    [InlineData(1, "0xC0000005")] // access violation
+    [InlineData(2, "0xC0000094")] // integer divide by zero
+    [InlineData(3, "0xE06D7363")] // a C++ exception leaving the decoder
+    public void NativeGuard_SurvivesTheFaultAndReportsIt(int kind, string code)
+    {
+        var fault = DecodeCrashGuard.NativeGuardSelfTest(kind);
+
+        Assert.NotNull(fault);
+        Assert.StartsWith(code, fault, StringComparison.Ordinal);
+        if (kind != 3) Assert.Contains("Glide.Native.dll", fault, StringComparison.OrdinalIgnoreCase); // a C++ throw is raised in KernelBase
+
+        Assert.Null(DecodeCrashGuard.NativeGuardSelfTest(0)); // no fault: nothing reported, nothing left over
+    }
+
+    [Fact]
+    public void FileRunningWhenTheProcessEnded_IsSuspectThenSkippedAfterASecondEnd()
+    {
+        var culprit = WriteFile("culprit.tif");
+        var bystander = WriteFile("bystander.jpg");
+        DecodeCrashGuard.Initialize(_root, "test");
+
+        // First crash: both files were being decoded.
+        using (var a = DecodeCrashGuard.Enter(culprit, "view"))
+        using (var b = DecodeCrashGuard.Enter(bystander, "thumbnail"))
+        {
+            Assert.False(a.Skip);
+            LeaveJournalOfEndedProcess();
+        }
+        Restart();
+
+        var snapshot = DecodeCrashGuard.Snapshot;
+        Assert.Equal(DecodeCrashGuard.EntryState.Suspect, snapshot[culprit].State);
+        Assert.Equal(DecodeCrashGuard.EntryState.Suspect, snapshot[bystander].State);
+        Assert.Contains(culprit, DecodeCrashGuard.LastStartupReport, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("previous_session_ended_while_decoding", File.ReadAllText(Path.Combine(_root, "crash.log")), StringComparison.Ordinal);
+
+        // The bystander decodes normally: cleared.
+        using (var b = DecodeCrashGuard.Enter(bystander, "thumbnail")) Assert.False(b.Skip);
+        Assert.False(DecodeCrashGuard.Snapshot.ContainsKey(bystander));
+
+        // Second crash while the suspect is decoded (alone): skipped from then on.
+        using (var a = DecodeCrashGuard.Enter(culprit, "view"))
+        {
+            Assert.False(a.Skip);
+            LeaveJournalOfEndedProcess();
+        }
+        Restart();
+
+        Assert.True(DecodeCrashGuard.IsSkipped(culprit));
+        using (var again = DecodeCrashGuard.Enter(culprit, "view")) Assert.True(again.Skip);
+        Assert.False(DecodeCrashGuard.IsSkipped(bystander));
+    }
+
+    [Fact]
+    public void ProcessEndedWhileThePdfEngineDrewOneDocument_SkipsItAfterTheFirstEnd()
+    {
+        var pdf = WriteFile("pattern.pdf");
+        var picture = WriteFile("photo.jpg");
+        DecodeCrashGuard.Initialize(_root, "test");
+        using (var caller = DecodeCrashGuard.Enter(pdf, "thumbnail"))
+        using (var engine = DecodeCrashGuard.Enter(pdf, "pdf", isolate: false))
+        using (var other = DecodeCrashGuard.Enter(picture, "thumbnail"))
+            LeaveJournalOfEndedProcess();
+        Restart();
+
+        Assert.True(DecodeCrashGuard.IsSkipped(pdf));
+        Assert.Equal(DecodeCrashGuard.EntryState.Suspect, DecodeCrashGuard.Snapshot[picture].State);
+    }
+
+    [Fact]
+    public void CleanExit_LeavesNothingAgainstRunningDecodes()
+    {
+        var file = WriteFile("slow.tif");
+        DecodeCrashGuard.Initialize(_root, "test");
+        var scope = DecodeCrashGuard.Enter(file, "thumbnail");
+        DecodeCrashGuard.Shutdown(); // the window closed while a decode ran
+        scope.Dispose();
+
+        DecodeCrashGuard.Initialize(_root, "test");
+        Assert.Empty(DecodeCrashGuard.Snapshot);
+        Assert.Null(DecodeCrashGuard.LastStartupReport);
+    }
+
+    [Fact]
+    public void NativeFaultInsideAScope_SkipsTheFileAtOnceAndLogsIt()
+    {
+        var file = WriteFile("broken.gif");
+        DecodeCrashGuard.Initialize(_root, "test");
+        DecodeCrashGuard.NativeFaultOverrideForTests = () => null;
+        using (var scope = DecodeCrashGuard.Enter(file, "probe"))
+        {
+            Assert.False(scope.Skip);
+            DecodeCrashGuard.NativeFaultOverrideForTests = () => "0xC0000005 at Glide.Native.dll+0x1234";
+        }
+        DecodeCrashGuard.NativeFaultOverrideForTests = () => null;
+
+        Assert.True(DecodeCrashGuard.IsSkipped(file));
+        Assert.Contains("native_fault_recovered", File.ReadAllText(Path.Combine(_root, "crash.log")), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ChangedFile_IsTriedAgain_AndTheMemorySurvivesARestart()
+    {
+        var file = WriteFile("broken.gif");
+        DecodeCrashGuard.Initialize(_root, "test");
+        DecodeCrashGuard.Remember(file, DecodeCrashGuard.EntryState.Skipped, "thumbnail", "test");
+        Thread.Sleep(400); // the store is written shortly after a change
+        Restart();
+        Assert.True(DecodeCrashGuard.IsSkipped(file));
+
+        File.WriteAllText(file, "a different, longer picture");
+        File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddMinutes(1));
+        Assert.False(DecodeCrashGuard.IsSkipped(file));
+        using var scope = DecodeCrashGuard.Enter(file, "thumbnail");
+        Assert.False(scope.Skip);
+    }
+
+    [Fact]
+    public void Suspects_AreDecodedOneAtATime()
+    {
+        var first = WriteFile("first.pdf");
+        var second = WriteFile("second.pdf");
+        DecodeCrashGuard.Initialize(_root, "test");
+        DecodeCrashGuard.Remember(first, DecodeCrashGuard.EntryState.Suspect, "pdf", "test");
+        DecodeCrashGuard.Remember(second, DecodeCrashGuard.EntryState.Suspect, "pdf", "test");
+        DecodeCrashGuard.SuspectWait = TimeSpan.FromSeconds(10);
+
+        var firstScope = DecodeCrashGuard.Enter(first, "pdf");
+        var secondEntered = new ManualResetEventSlim(false);
+        var other = new Thread(() =>
+        {
+            using var scope = DecodeCrashGuard.Enter(second, "pdf");
+            secondEntered.Set();
+        }) { IsBackground = true };
+        other.Start();
+
+        Assert.False(secondEntered.Wait(300)); // waits while the first suspect runs
+        firstScope.Dispose();
+        Assert.True(secondEntered.Wait(5000));
+        other.Join(5000);
+        Assert.Empty(DecodeCrashGuard.Snapshot); // both decoded without ending the process: cleared
+    }
+
+    [Fact]
+    public void WithoutInitialize_NothingIsJournaledOrSkipped()
+    {
+        var file = WriteFile("any.jpg");
+        using var scope = DecodeCrashGuard.Enter(file, "thumbnail");
+        Assert.False(scope.Skip);
+        Assert.False(DecodeCrashGuard.IsActive);
+        Assert.False(File.Exists(Journal));
+    }
+}

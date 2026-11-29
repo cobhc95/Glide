@@ -56,6 +56,20 @@ public static partial class PdfPageRenderer
 
     private const int MaxRemembered = 512;
 
+    /// <summary>
+    /// 5.2.4 (issue #7): document bytes being rendered at once. Each render holds its document in memory twice (the managed read
+    /// and the engine's copy) plus a software Direct3D device, so a folder of large textbooks with every thumbnail lane on a PDF
+    /// asked for gigabytes at once. Small PDFs still render side by side; large ones take turns (one always runs, whatever its size).
+    /// </summary>
+    internal const long RenderBudgetBytes = 256L * 1024 * 1024;
+
+    /// <summary>How long a render waits for room in the budget before it gives up (no picture this time).</summary>
+    internal static TimeSpan SlotWait { get; set; } = TimeSpan.FromSeconds(30);
+
+    private static readonly object BudgetGate = new();
+    private static long _bytesInFlight;
+    private static int _rendersInFlight;
+
     private static readonly ConcurrentDictionary<string, DocumentFacts> Documents = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, int> SelectedPages = new(StringComparer.OrdinalIgnoreCase);
 
@@ -84,6 +98,7 @@ public static partial class PdfPageRenderer
         SelectedPages.Clear();
         Timeout = DefaultTimeout;
         CallOverrideForTests = null;
+        SlotWait = TimeSpan.FromSeconds(30);
     }
 
     public static bool IsPdfPath(string? path) =>
@@ -177,11 +192,31 @@ public static partial class PdfPageRenderer
     {
         bitmap = null;
         if (!IsPdfPath(path) || !File.Exists(path)) return PdfRenderStatus.Failed;
-        var status = TryGetPageInfo(path, page, out var info);
-        if (status != PdfRenderStatus.Ok) return status;
-        var (width, height) = ComputeSize(info.WidthDips, info.HeightDips, boxWidth, boxHeight);
+        NativeOutcome? outcome;
+        if (page >= 0 && CallOverrideForTests is null && !HasPageInfo(path, page))
+        {
+            // 5.2.4: the page size is not known yet (an Explorer tile, the first view): one call reads the document once, measures
+            // the page and draws it fitted to the box, instead of a measuring call followed by a drawing call.
+            var box = boxWidth > 0 && boxHeight > 0 ? (boxWidth, boxHeight) : (MaxLongestSide, MaxLongestSide);
+            outcome = Run(path, page, box.Item1, box.Item2, fit: true);
+        }
+        else
+        {
+            var status = TryGetPageInfo(path, page, out var info);
+            if (status != PdfRenderStatus.Ok) return status;
+            var (width, height) = ComputeSize(info.WidthDips, info.HeightDips, boxWidth, boxHeight);
+            outcome = Run(path, page, width, height);
+        }
+        return TakeBitmap(outcome, out bitmap);
+    }
 
-        var outcome = Run(path, page, width, height);
+    private static bool HasPageInfo(string path, int page) =>
+        Documents.TryGetValue(KeyOf(path), out var facts) && facts.PageCount > 0 && (page >= facts.PageCount || facts.Sizes.ContainsKey(page));
+
+    private static PdfRenderStatus TakeBitmap(NativeOutcome? outcome, out Bitmap? bitmap)
+    {
+        bitmap = null;
+        PdfRenderStatus status;
         try
         {
             if (outcome is null) return PdfRenderStatus.Failed;
@@ -208,14 +243,54 @@ public static partial class PdfPageRenderer
     }
 
     /// <summary>One worker call under the time limit; null when the file is known to hang, the worker hung, threw or there is none to spare.</summary>
-    private static NativeOutcome? Run(string path, int page, int destWidth, int destHeight)
+    private static NativeOutcome? Run(string path, int page, int destWidth, int destHeight, bool fit = false)
     {
-        if (!ShellPreviewGuard.TryRun<NativeOutcome>(path,
-                () => CallOverrideForTests is { } fake ? fake(path, page, destWidth, destHeight) : NativeCall(path, page, destWidth, destHeight),
-                out var outcome, ApartmentState.MTA, "Glide PDF page", Timeout))
-            return null;
-        Remember(path, page, outcome);
-        return outcome;
+        var bytes = DocumentLength(path);
+        if (!EnterBudget(bytes, ShellPreviewGuard.AmbientToken)) return null; // busy: no picture this time, nothing remembered
+        try
+        {
+            if (!ShellPreviewGuard.TryRun<NativeOutcome>(path,
+                    () => CallOverrideForTests is { } fake ? fake(path, page, destWidth, destHeight) : NativeCall(path, page, destWidth, destHeight, fit),
+                    out var outcome, ApartmentState.MTA, "Glide PDF page", Timeout))
+                return null;
+            Remember(path, page, outcome);
+            return outcome;
+        }
+        finally { LeaveBudget(bytes); }
+    }
+
+    private static long DocumentLength(string path)
+    {
+        try { return Math.Clamp(new FileInfo(path).Length, 0, MaxDocumentBytes); }
+        catch { return 0; }
+    }
+
+    private static bool EnterBudget(long bytes, CancellationToken token)
+    {
+        var deadline = Environment.TickCount64 + (long)SlotWait.TotalMilliseconds;
+        lock (BudgetGate)
+        {
+            while (_rendersInFlight > 0 && _bytesInFlight + bytes > RenderBudgetBytes)
+            {
+                token.ThrowIfCancellationRequested();
+                var left = deadline - Environment.TickCount64;
+                if (left <= 0) return false;
+                Monitor.Wait(BudgetGate, (int)Math.Min(left, 100)); // short waits so a cancelled decode stops waiting
+            }
+            _bytesInFlight += bytes;
+            _rendersInFlight++;
+            return true;
+        }
+    }
+
+    private static void LeaveBudget(long bytes)
+    {
+        lock (BudgetGate)
+        {
+            _bytesInFlight -= bytes;
+            _rendersInFlight--;
+            Monitor.PulseAll(BudgetGate);
+        }
     }
 
     private static void Remember(string path, int page, NativeOutcome outcome)
@@ -227,7 +302,7 @@ public static partial class PdfPageRenderer
         if (outcome.Status == 1) facts.Sizes[page] = (outcome.Info.WidthDips, outcome.Info.HeightDips);
     }
 
-    private static unsafe NativeOutcome? NativeCall(string path, int page, int destWidth, int destHeight)
+    private static unsafe NativeOutcome? NativeCall(string path, int page, int destWidth, int destHeight, bool fit)
     {
         byte[] document;
         try
@@ -246,7 +321,12 @@ public static partial class PdfPageRenderer
             NativeImageDecoder.NativeDecodedImage image;
             NativePageInfo info;
             fixed (byte* data = document)
-                status = GlidePdfRenderPage(data, (uint)document.Length, (uint)Math.Max(0, page), (uint)Math.Max(0, destWidth), (uint)Math.Max(0, destHeight), out image, out info);
+            {
+                status = fit
+                    ? GlidePdfRenderPageFit(data, (uint)document.Length, (uint)Math.Max(0, page), (uint)Math.Max(1, destWidth), (uint)Math.Max(1, destHeight),
+                        (float)NominalScale, MaxLongestSide, out image, out info)
+                    : GlidePdfRenderPage(data, (uint)document.Length, (uint)Math.Max(0, page), (uint)Math.Max(0, destWidth), (uint)Math.Max(0, destHeight), out image, out info);
+            }
             var outcome = new NativeOutcome
             {
                 Status = status,
@@ -288,6 +368,10 @@ public static partial class PdfPageRenderer
         public float Width;
         public float Height;
     }
+
+    [LibraryImport("Glide.Native", EntryPoint = "GlidePdfRenderPageFit")]
+    private static unsafe partial int GlidePdfRenderPageFit(byte* data, uint size, uint pageIndex, uint boxWidth, uint boxHeight, float fitScale,
+        uint fitMaxSide, out NativeImageDecoder.NativeDecodedImage image, out NativePageInfo info);
 
     [LibraryImport("Glide.Native", EntryPoint = "GlidePdfRenderPage")]
     private static unsafe partial int GlidePdfRenderPage(byte* data, uint size, uint pageIndex, uint destWidth, uint destHeight,

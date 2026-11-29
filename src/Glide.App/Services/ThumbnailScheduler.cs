@@ -377,7 +377,10 @@ internal sealed class ThumbnailScheduler
             if (_ioIdle > 0) { Monitor.PulseAll(_gate); return; }
             if (_ioWorkers >= _ioLanes * 2 + 2) return;
             _ioWorkers++;
-            var worker = new Thread(IoWorkerLoop, 256 * 1024) { IsBackground = true, Name = "Glide thumbnail I/O" };
+            // 5.2.4 (issue #7): the default 1 MB stack. The I/O stage asks the Windows thumbnail cache, which runs the Shell and
+            // whatever hooks into it on the PC (antivirus, cloud drives, shell extensions); a 256 KB stack could overflow inside
+            // that code, which no handler can catch. Only what a thread touches is committed, so the larger reserve costs nothing.
+            var worker = new Thread(IoWorkerLoop) { IsBackground = true, Name = "Glide thumbnail I/O" };
             worker.Start();
         }
     }
@@ -455,7 +458,7 @@ internal sealed class ThumbnailScheduler
             if (!job.Token.IsCancellationRequested)
             {
                 if (IoTimeout > TimeSpan.Zero && IoTimeout != System.Threading.Timeout.InfiniteTimeSpan)
-                    watchdog = new Timer(_ => IoTimedOut(job), null, IoTimeout, System.Threading.Timeout.InfiniteTimeSpan);
+                    watchdog = new Timer(_ => IoTimedOutGuarded(job), null, IoTimeout, System.Threading.Timeout.InfiniteTimeSpan);
                 if (MemoryCache?.TryCreate(ThumbnailMemoryCache.KeyFor(job.Request)) is { } remembered)
                     prepared = new ThumbnailPrepared { Ready = remembered, Source = ThumbnailSource.Memory };
                 else if (TryClaimPrefetchDiskHit(job))
@@ -586,6 +589,13 @@ internal sealed class ThumbnailScheduler
                 _decodePending.Add(owner);
             }
         }
+    }
+
+    // A timer callback runs on the thread pool, where an exception would end the process (5.2.4).
+    private void IoTimedOutGuarded(Job job)
+    {
+        try { IoTimedOut(job); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { /* the tile keeps its glyph; the lane was already released or is released by the read */ }
     }
 
     private void IoTimedOut(Job job)

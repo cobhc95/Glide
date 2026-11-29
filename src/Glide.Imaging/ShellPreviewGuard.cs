@@ -48,6 +48,9 @@ public static class ShellPreviewGuard
     // to a pool thread without a token parameter).
     [ThreadStatic] private static CancellationToken t_ambient;
 
+    /// <summary>The cancellation of the decode running on this thread (default when none was set).</summary>
+    internal static CancellationToken AmbientToken => t_ambient;
+
     /// <summary>Files remembered as timed out (tests, diagnostics).</summary>
     public static int RememberedCount => TimedOut.Count;
 
@@ -101,11 +104,17 @@ public static class ShellPreviewGuard
         var token = t_ambient;
         token.ThrowIfCancellationRequested();
         var key = KeyOf(path);
-        if (TimedOut.ContainsKey(key)) return false;
+        if (TimedOut.ContainsKey(key) || DecodeCrashGuard.IsSkipped(path)) return false;
         if (Volatile.Read(ref _abandonedWorkers) >= MaxAbandonedWorkers) return false;
 
         var limit = timeout ?? Timeout;
-        var job = new Job<T>(work);
+        // 5.2.4: the worker journals the file itself (it can outlive this wait); its caller holds the suspect gate if one is needed.
+        var kind = apartment == ApartmentState.MTA ? "pdf" : "shell";
+        var job = new Job<T>(() =>
+        {
+            using var crashGuard = DecodeCrashGuard.Enter(path, kind, isolate: false);
+            return crashGuard.Skip ? null : work();
+        });
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var worker = new Thread(job.Run) { IsBackground = true, Name = threadName };
         worker.SetApartmentState(apartment);

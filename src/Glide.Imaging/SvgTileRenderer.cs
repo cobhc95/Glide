@@ -105,6 +105,7 @@ public static partial class SvgTileRenderer
                 finally { ArrayPool<byte>.Shared.Return(rented); }
                 document = inflated.ToArray();
             }
+            if (!SvgSafety.Check(document, out _)) return false; // 5.2.4: Direct2D's parser recurses too
             if (!TryGetDirect2DSize(document, out var width, out var height)) return false;
             fixed (byte* data = document)
             {

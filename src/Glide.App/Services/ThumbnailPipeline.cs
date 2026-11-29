@@ -254,7 +254,11 @@ internal sealed class ThumbnailPipeline : IThumbnailPipeline
 
     /// <summary>Windows' thumbnail cache only (never extracts): the cached picture scaled into a square box of the tile width.</summary>
     internal static Bitmap? ProbeWindowsCache(string path, int width)
-        => NativeImageDecoder.TryDecodeShellCachedBounded(path.Replace('/', '\\'), width, width, out var bitmap) ? bitmap : null; // the shell wants backslashes
+    {
+        using var crashGuard = DecodeCrashGuard.Enter(path, "shell");
+        if (crashGuard.Skip) return null;
+        return NativeImageDecoder.TryDecodeShellCachedBounded(path.Replace('/', '\\'), width, width, out var bitmap) ? bitmap : null; // the shell wants backslashes
+    }
 
     private void ReadWhole(string path, long expectedLength, ThumbnailPrepared prepared, ThumbnailTiming timing)
     {

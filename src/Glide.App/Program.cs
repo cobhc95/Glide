@@ -188,7 +188,14 @@ internal static partial class Program
             TaskScheduler.UnobservedTaskException += (_, eventArgs) =>
                 LiveDiagnosticTrace.WriteException("task", "unobserved_exception", eventArgs.Exception);
             AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+            {
                 LiveDiagnosticTrace.Write("process", "process_exit_event");
+                Glide.Imaging.DecodeCrashGuard.Shutdown(); // a clean exit: decodes still running are not held against their files
+            };
+            // 5.2.4 (GitHub issue #7): files that ended an earlier session are isolated, then skipped; this session's decodes are
+            // journaled. Off the startup path: it finishes long before Avalonia has a window.
+            _ = Task.Run(() => Glide.Imaging.DecodeCrashGuard.Initialize(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Glide"), AppVersion.DiagnosticTag));
 
             // Do not start storage warm-up before Avalonia. The real Glide shell now owns perceived
             // startup latency; file speculation begins only after that shell has had a chance to paint.

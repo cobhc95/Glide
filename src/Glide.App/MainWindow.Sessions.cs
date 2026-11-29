@@ -610,11 +610,13 @@ public partial class MainWindow
         var oldPath = _currentPath;
         var oldIndex = Math.Max(0, _navigator.Index);
         var folder = Path.GetDirectoryName(oldPath);
+        var startedUtc = DateTime.UtcNow;
         try
         {
             // RecycleAsync checks the file and talks to the Recycle Bin on a worker thread.
             if (!await _fileOperations.RecycleAsync(oldPath)) return;
             _diagnostics.Write("file", "recycle_delete", new { path = oldPath });
+            _deleteUndo.PushRecycled([oldPath], startedUtc, DeleteUndoWhereImage);
         }
         catch (OperationCanceledException)
         {
@@ -627,6 +629,7 @@ public partial class MainWindow
         }
 
         await ShowNeighbourAfterDeleteAsync(folder, oldIndex);
+        ShowUndoHint($"Moved '{Path.GetFileName(oldPath)}' to the Recycle Bin. Ctrl+Z to undo");
     }
 
     private readonly PermanentDeleteConfirmations _permanentDeleteConfirmations = new();
@@ -805,6 +808,7 @@ public partial class MainWindow
             Item("Rename…", GlideCommand.RenameFile, hasFile, "Rename"),
             Item("Delete to Recycle Bin", GlideCommand.DeleteFile, hasFile, "Delete"),
             Item("Delete permanently…", GlideCommand.DeleteFilePermanently, hasFile, "Delete"),
+            Item("Undo delete", GlideCommand.UndoDelete, CanUndoDelete, "RotateLeft"),
             Separator(),
             Item("Print…", GlideCommand.Print, hasImage, "Print")
         };

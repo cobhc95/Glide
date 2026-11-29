@@ -1,5 +1,6 @@
 // 5.2.0 native TIFF reader. See GlideTiff.h.
 #include "GlideTiff.h"
+#include "GlideGuard.h"
 #include "GlideCmyk.h"
 #include "GlideJpeg.h"
 #include <objbase.h>
@@ -952,7 +953,14 @@ bool DecodeUnit(const LevelJob& job, u64 unit, Scratch& s, unsigned innerThreads
             try { Scratch sc; convert(b, e, sc); }
             catch (...) { good = false; }
         };
-        try { for (u32 b = chunk; b < rows; b += chunk) workers.emplace_back(part, b, std::min(rows, b + chunk)); }
+        // 5.2.4: the file is mapped, so a page that cannot be read (a cloud placeholder, a share or a stick that went away) faults
+        // on whichever thread touches it; a thread this decoder started is not under the export's guard, so it has its own.
+        auto guardedPart = [&](u32 b, u32 e)
+        {
+            auto body = [&]() -> int { part(b, e); return 1; };
+            if (GlideGuarded(body, 0) == 0) good = false;
+        };
+        try { for (u32 b = chunk; b < rows; b += chunk) workers.emplace_back(guardedPart, b, std::min(rows, b + chunk)); }
         catch (...) { good = false; }
         part(0, std::min(rows, chunk));
         for (auto& w : workers) w.join();
@@ -1001,8 +1009,14 @@ bool DecodeLevel(const LevelJob& job, unsigned maxThreads)
         }
         catch (...) { ok = false; }
     };
+    // 5.2.4: see guardedPart in DecodeUnit (a fault on a worker thread ended the process).
+    auto guardedWork = [&]()
+    {
+        auto body = [&]() -> int { work(); return 1; };
+        if (GlideGuarded(body, 0) == 0) ok = false;
+    };
     std::vector<std::thread> workers;
-    try { for (unsigned t = 1; t < threads; ++t) workers.emplace_back(work); }
+    try { for (unsigned t = 1; t < threads; ++t) workers.emplace_back(guardedWork); }
     catch (...) { } // fewer threads than planned: the work counter still hands every group to someone
     work();
     for (auto& w : workers) w.join();

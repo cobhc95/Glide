@@ -123,6 +123,7 @@ public partial class MainWindow
             items.Add(ExplorerMenuItem("Refresh", () => BrowserRefreshClicked(null, new RoutedEventArgs()), "fixed.explorer.refresh", "Refresh"));
             items.Add(ExplorerSeparator());
             items.Add(ExplorerMenuItem("Paste", () => _ = ExplorerPasteAsync(folder!), "fixed.explorer.paste", "Paste", enabled: folder is not null && clipboardHasFiles));
+            AddUndoDeleteMenuItem(items);
             items.Add(ExplorerSeparator());
             items.Add(ExplorerMenuItem("New folder", () => _ = ExplorerNewFolderAsync(), "fixed.explorer.newFolder", "Plus", enabled: folder is not null));
             items.Add(ExplorerMenuItem("Select all", () => SelectAllBrowserEntries(), "fixed.explorer.selectAll", "Check", enabled: _browserEntries.Count > 0));
@@ -156,6 +157,7 @@ public partial class MainWindow
             items.Add(ExplorerSeparator());
             items.Add(ExplorerMenuItem("Rename", () => BeginExplorerRename(ExplorerIndexOf(one)), "fixed.explorer.rename", "Rename"));
             items.Add(ExplorerMenuItem("Delete", () => _ = ExplorerDeleteSelectionAsync(permanent: false), "fixed.explorer.delete", "Delete"));
+            AddUndoDeleteMenuItem(items);
             if (!directory && File.Exists(path) && one.IsImage)
                 items.Add(ExplorerMenuItem("Print…", () => _ = PrintFileAsync(path), Ctx + "explorer.printThisItem", "Print"));
             items.Add(ExplorerSeparator());
@@ -180,6 +182,7 @@ public partial class MainWindow
             var batch = selected.ToList();
             items.Add(ExplorerMenuItem($"Rename {selected.Count} items…", () => _ = ExplorerBatchRenameAsync(batch), "fixed.explorer.rename", "Rename"));
             items.Add(ExplorerMenuItem($"Delete {selected.Count} items", () => _ = ExplorerDeleteSelectionAsync(permanent: false), "fixed.explorer.delete", "Delete"));
+            AddUndoDeleteMenuItem(items);
             items.Add(ExplorerSeparator());
             var target = entry!;
             items.Add(ExplorerMenuItem($"Properties of {ExplorerMenuName(target.Name)}", () => ShowExplorerProperties(target), "fixed.explorer.properties", "Info"));

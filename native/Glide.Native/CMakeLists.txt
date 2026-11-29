@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # this DLL fail to load on PCs without it.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 project(GlideNative LANGUAGES C CXX)
-add_library(Glide.Native SHARED GlideNative.cpp GlideJpeg.cpp GlideJpegDc.cpp GlideCmyk.cpp GlideTiff.cpp GlideWebp.cpp GlideVideo.cpp GlideSvg.cpp GlidePdf.cpp)
+add_library(Glide.Native SHARED GlideNative.cpp GlideJpeg.cpp GlideJpegDc.cpp GlideCmyk.cpp GlideTiff.cpp GlideWebp.cpp GlideVideo.cpp GlideSvg.cpp GlidePdf.cpp GlideGuard.cpp)
 target_compile_features(Glide.Native PRIVATE cxx_std_20)
 target_compile_definitions(Glide.Native PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(Glide.Native PRIVATE windowscodecs ole32 oleaut32 propsys shell32 mfplat mfuuid mfreadwrite d3d11 dxgi d2d1 shlwapi)

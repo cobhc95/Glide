@@ -285,6 +285,8 @@ public static class AppActionRegistry
             ["pdf", "page", "pages", "previous page", "document", "multi-page", "multipage", "frame"]),
         Cmd("pdf.nextPage", "Next PDF page", "Viewing", GlideCommand.PdfNextPage, ["Shift+PageDown"],
             ["pdf", "page", "pages", "next page", "document", "multi-page", "multipage", "frame"]),
+        // 5.2.4: works in the image view and in an Explorer tab (so it is not in ViewerOnlyIds). Destructive + NoGesture keep it out of the gesture picker.
+        Cmd("file.undoDelete", "Undo delete", "File", GlideCommand.UndoDelete, ["Ctrl+Z"], ["undo", "restore", "recycle bin", "undelete", "ctrl+z", "deleted file"]) with { Destructive = true, Inputs = NoGesture, Contexts = AppActionContexts.Viewer | AppActionContexts.Explorer, Description = "Puts the last file you deleted (or the last Explorer delete) back from the Recycle Bin, or cancels a delayed permanent delete that is still waiting." },
         Cmd("explorer.showInWindows", "Show in Windows File Explorer", "Explorer", GlideCommand.ShowFolderInWindowsExplorer, [],
             ["windows explorer", "file explorer", "reveal", "open folder", "show this folder", "select file"]) with { Contexts = AppActionContexts.Explorer, Description = "Opens the folder in Windows File Explorer with the selected item selected." },
         Cmd("explorer.showInAlternative", "Show in alternative file manager", "Explorer", GlideCommand.ShowInAlternativeFileManager, [],

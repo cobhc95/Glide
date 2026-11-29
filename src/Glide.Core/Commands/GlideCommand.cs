@@ -143,5 +143,7 @@ public enum GlideCommand
     /// <summary>Shows the previous page of the PDF in the viewer (the frame keys do the same while a PDF is open). Appended (5.2.2, issue #6).</summary>
     PdfPreviousPage,
     /// <summary>Shows the next page of the PDF in the viewer. Appended (5.2.2, issue #6).</summary>
-    PdfNextPage
+    PdfNextPage,
+    /// <summary>Undo the last delete: restores items from the Recycle Bin (or cancels a pending delayed delete). Ctrl+Z. Appended (5.2.4).</summary>
+    UndoDelete
 }

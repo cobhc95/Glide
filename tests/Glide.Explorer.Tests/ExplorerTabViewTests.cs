@@ -365,8 +365,8 @@ public sealed class ExplorerTabViewTests
             // Folder tiles use the folder glyph, no bitmap.
             var folder = h.Tile("Alpha")!;
             Assert.Empty(folder.GetVisualDescendants().OfType<Image>());
-            var folderGlyph = folder.GetVisualDescendants().OfType<Glide.App.Controls.GlideIconView>().First();
-            Assert.Equal("Folder", folderGlyph.Kind);
+            // 5.2.2: a folder without pictures is drawn as the flat folder (FolderPreviewVisual), never a file-type glyph.
+            Assert.DoesNotContain(folder.GetVisualDescendants().OfType<Glide.App.Controls.GlideIconView>(), g => g.IsVisible && g.Kind != "Folder");
         });
     }
 

@@ -1,3 +1,4 @@
+#include "GlideGuard.h"
 #include <windows.h>
 #include <wincodec.h>
 #include <propvarutil.h>
@@ -130,7 +131,15 @@ extern "C" __declspec(dllexport) HCURSOR __cdecl GlideCreateZoomCursor(int zoomO
     return cursor;
 }
 
+static int GlideProbeImageWUnguarded(const wchar_t* path, GlideImageInfo* info);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
 extern "C" __declspec(dllexport) int __cdecl GlideProbeImageW(const wchar_t* path, GlideImageInfo* info)
+{
+    return GLIDE_GUARDED(0, GlideProbeImageWUnguarded(path, info));
+}
+
+static int GlideProbeImageWUnguarded(const wchar_t* path, GlideImageInfo* info)
 {
     if (!path || !info) return 0;
     *info = {};
@@ -153,6 +162,9 @@ extern "C" __declspec(dllexport) int __cdecl GlideProbeImageW(const wchar_t* pat
     UINT frameCount = 0;
     if (SUCCEEDED(hr)) hr = decoder->GetFrameCount(&frameCount);
     if (SUCCEEDED(hr) && frameCount > 0) hr = decoder->GetFrame(0, &frame);
+    // 5.2.4 (issue #7): a decoder that reports no frames (a damaged GIF / ICO / TIFF, a wrong extension) left `frame` null and the
+    // next line dereferenced it, which ended the process while the Explorer tab measured the pictures of a folder.
+    if (SUCCEEDED(hr) && !frame) hr = E_FAIL;
 
     UINT width = 0, height = 0;
     if (SUCCEEDED(hr)) hr = frame->GetSize(&width, &height);
@@ -439,6 +451,7 @@ static int DecodeImageBoundedW(const wchar_t* path, std::uint32_t maxWidth, std:
     if (SUCCEEDED(hr)) hr = factory->CreateDecoderFromFilename(path, nullptr, GENERIC_READ,
                                                                WICDecodeMetadataCacheOnDemand, &decoder);
     if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, &frame);
+    if (SUCCEEDED(hr) && !frame) hr = E_FAIL; // a third-party codec may succeed without a frame
     UINT width = 0, height = 0;
     if (SUCCEEDED(hr)) hr = frame->GetSize(&width, &height);
     const auto orientation = ReadOrientation(frame);
@@ -552,7 +565,15 @@ static int DecodeImageBoundedW(const wchar_t* path, std::uint32_t maxWidth, std:
     return ok;
 }
 
+static int GlideDecodeImageWUnguarded(const wchar_t* path, std::uint32_t maxLongestSide, GlideDecodedImage* image);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
 extern "C" __declspec(dllexport) int __cdecl GlideDecodeImageW(const wchar_t* path, std::uint32_t maxLongestSide, GlideDecodedImage* image)
+{
+    return GLIDE_GUARDED(0, GlideDecodeImageWUnguarded(path, maxLongestSide, image));
+}
+
+static int GlideDecodeImageWUnguarded(const wchar_t* path, std::uint32_t maxLongestSide, GlideDecodedImage* image)
 {
     return DecodeImageBoundedW(path, maxLongestSide, maxLongestSide, false, true, image);
 }
@@ -606,7 +627,7 @@ static void OrientIntoSurface(const std::uint8_t* source, std::uint32_t width, s
     try
     {
         for (std::uint32_t t = 1; t < threads && t * rows < height; ++t)
-            workers.emplace_back(band, t * rows, std::min(height, (t + 1) * rows));
+            workers.emplace_back([&band](std::uint32_t b, std::uint32_t e) { GlideGuardedCall(band, b, e); }, t * rows, std::min(height, (t + 1) * rows));
     }
     catch (...) { } // a thread could not start: the remaining rows run below
     const std::uint32_t done = static_cast<std::uint32_t>(workers.size()) + 1;
@@ -646,6 +667,7 @@ static bool CopyBandsParallel(const wchar_t* path, IWICFormatConverter* firstBan
         if (SUCCEEDED(hr)) hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
         if (SUCCEEDED(hr)) hr = factory->CreateDecoderFromFilename(path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
         if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, &frame);
+        if (SUCCEEDED(hr) && !frame) hr = E_FAIL; // a third-party codec may succeed without a frame
         UINT w = 0, h = 0;
         if (SUCCEEDED(hr)) hr = frame->GetSize(&w, &h);
         if (SUCCEEDED(hr) && (w != width || h != height)) hr = E_FAIL; // the file changed under us
@@ -662,7 +684,8 @@ static bool CopyBandsParallel(const wchar_t* path, IWICFormatConverter* firstBan
     std::vector<std::thread> workers;
     try
     {
-        for (unsigned band = 1; band < bands; ++band) workers.emplace_back(decodeBand, band);
+        for (unsigned band = 1; band < bands; ++band)
+            workers.emplace_back([&decodeBand, &ok](unsigned b) { if (!GlideGuardedCall(decodeBand, b)) ok = false; }, band);
     }
     catch (...) { ok = false; } // a thread could not start: finish what started, then fall back
     decodeBand(0);
@@ -687,7 +710,15 @@ static unsigned ParallelBandCount(IWICBitmapDecoder* decoder, UINT width, UINT h
 // surface (cache-blocked, multi-threaded) instead of returning 2 so the caller re-decoded it through the
 // buffered path (decode + orient + managed copy); TIFF and BMP of 4 MP and more decode in parallel bands.
 // Status 2 is still understood by the managed side for older bridges.
+static int GlideDecodeImageIntoWUnguarded(const wchar_t* path, GlideSurfaceAllocator allocate, void* context);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
 extern "C" __declspec(dllexport) int __cdecl GlideDecodeImageIntoW(const wchar_t* path, GlideSurfaceAllocator allocate, void* context)
+{
+    return GLIDE_GUARDED(0, GlideDecodeImageIntoWUnguarded(path, allocate, context));
+}
+
+static int GlideDecodeImageIntoWUnguarded(const wchar_t* path, GlideSurfaceAllocator allocate, void* context)
 {
     if (!path || !allocate) return 0;
     if (GlideIsWebpPath(path)) return 0; // 5.1.7: WebP full frames are decoded by Skia (see DecodeImageBoundedW)
@@ -714,6 +745,7 @@ extern "C" __declspec(dllexport) int __cdecl GlideDecodeImageIntoW(const wchar_t
     if (SUCCEEDED(hr)) hr = factory->CreateDecoderFromFilename(path, nullptr, GENERIC_READ,
                                                                WICDecodeMetadataCacheOnDemand, &decoder);
     if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, &frame);
+    if (SUCCEEDED(hr) && !frame) hr = E_FAIL; // a third-party codec may succeed without a frame
     UINT width = 0, height = 0;
     if (SUCCEEDED(hr)) hr = frame->GetSize(&width, &height);
     std::uint16_t orientation = 1;
@@ -766,7 +798,15 @@ extern "C" __declspec(dllexport) int __cdecl GlideDecodeImageIntoW(const wchar_t
 
 // Compatibility entry point retains the safe colour-first behaviour. New managed callers use the
 // Ex variant so Maximum speed can deliberately opt into level 0 while Balanced remains colour-first.
+static int GlideDecodeImageBoundedWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
 extern "C" __declspec(dllexport) int __cdecl GlideDecodeImageBoundedW(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image)
+{
+    return GLIDE_GUARDED(0, GlideDecodeImageBoundedWUnguarded(path, maxWidth, maxHeight, image));
+}
+
+static int GlideDecodeImageBoundedWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image)
 {
     return DecodeImageBoundedW(path, maxWidth, maxHeight, true, true, image);
 }
@@ -842,8 +882,15 @@ static void AreaAverageToBox(GlideDecodedImage* image, std::uint32_t maxWidth, s
 
 // Explorer tab thumbnails (5.1.7): JPEG only, libjpeg-turbo DCT-scaled (or the camera's MPF preview when it covers the
 // box), fast IDCT, EXIF orientation applied. 0 = not handled here (caller uses its general decoder).
-extern "C" __declspec(dllexport) int __cdecl GlideDecodeJpegThumbnailW(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight,
-                                                                       GlideDecodedImage* image)
+static int GlideDecodeJpegThumbnailWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
+extern "C" __declspec(dllexport) int __cdecl GlideDecodeJpegThumbnailW(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image)
+{
+    return GLIDE_GUARDED(0, GlideDecodeJpegThumbnailWUnguarded(path, maxWidth, maxHeight, image));
+}
+
+static int GlideDecodeJpegThumbnailWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image)
 {
     if (!path || !image || maxWidth == 0 || maxHeight == 0) return 0;
     *image = {};
@@ -855,8 +902,15 @@ extern "C" __declspec(dllexport) int __cdecl GlideDecodeJpegThumbnailW(const wch
 
 // 5.2.0 Explorer thumbnails from memory: the same decode as GlideDecodeJpegThumbnailW for a JPEG the caller already read (the
 // thumbnail pipeline's I/O stage), so the slow first open of the file is not paid on a decode lane. 0 = not handled here.
-extern "C" __declspec(dllexport) int __cdecl GlideDecodeJpegThumbnailMemory(const std::uint8_t* data, std::uint64_t size, std::uint32_t maxWidth,
-                                                                            std::uint32_t maxHeight, GlideDecodedImage* image)
+static int GlideDecodeJpegThumbnailMemoryUnguarded(const std::uint8_t* data, std::uint64_t size, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
+extern "C" __declspec(dllexport) int __cdecl GlideDecodeJpegThumbnailMemory(const std::uint8_t* data, std::uint64_t size, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image)
+{
+    return GLIDE_GUARDED(0, GlideDecodeJpegThumbnailMemoryUnguarded(data, size, maxWidth, maxHeight, image));
+}
+
+static int GlideDecodeJpegThumbnailMemoryUnguarded(const std::uint8_t* data, std::uint64_t size, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image)
 {
     if (!data || !image || size == 0 || maxWidth == 0 || maxHeight == 0) return 0;
     *image = {};
@@ -865,8 +919,15 @@ extern "C" __declspec(dllexport) int __cdecl GlideDecodeJpegThumbnailMemory(cons
     return 1;
 }
 
-extern "C" __declspec(dllexport) int __cdecl GlideDecodeImageBoundedExW(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight,
-                                                                          int progressiveColourFirst, GlideDecodedImage* image)
+static int GlideDecodeImageBoundedExWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, int progressiveColourFirst, GlideDecodedImage* image);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
+extern "C" __declspec(dllexport) int __cdecl GlideDecodeImageBoundedExW(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, int progressiveColourFirst, GlideDecodedImage* image)
+{
+    return GLIDE_GUARDED(0, GlideDecodeImageBoundedExWUnguarded(path, maxWidth, maxHeight, progressiveColourFirst, image));
+}
+
+static int GlideDecodeImageBoundedExWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, int progressiveColourFirst, GlideDecodedImage* image)
 {
     return DecodeImageBoundedW(path, maxWidth, maxHeight, true, progressiveColourFirst != 0, image);
 }
@@ -891,6 +952,7 @@ static bool DecodeBoxBand(const wchar_t* path, UINT width, UINT height, std::uin
     if (SUCCEEDED(hr)) hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
     if (SUCCEEDED(hr)) hr = factory->CreateDecoderFromFilename(path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
     if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, &frame);
+    if (SUCCEEDED(hr) && !frame) hr = E_FAIL; // a third-party codec may succeed without a frame
     UINT w = 0, h = 0;
     if (SUCCEEDED(hr)) hr = frame->GetSize(&w, &h);
     if (SUCCEEDED(hr) && (w != width || h != height)) hr = E_FAIL; // the file changed under us
@@ -965,7 +1027,7 @@ static bool DecodeBandedBoxReduced(const wchar_t* path, UINT width, UINT height,
         catch (...) { ok = false; }
     };
     std::vector<std::thread> workers;
-    try { for (unsigned band = 1; band < bands; ++band) workers.emplace_back(run, band); }
+    try { for (unsigned band = 1; band < bands; ++band) workers.emplace_back([&run, &ok](unsigned b) { if (!GlideGuardedCall(run, b)) ok = false; }, band); }
     catch (...) { ok = false; }
     run(0);
     for (auto& worker : workers) worker.join();
@@ -1023,6 +1085,7 @@ static int DecodeThumbnailWic(const wchar_t* path, std::uint32_t maxWidth, std::
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
     if (SUCCEEDED(hr)) hr = factory->CreateDecoderFromFilename(path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
     if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, &frame);
+    if (SUCCEEDED(hr) && !frame) hr = E_FAIL; // a third-party codec may succeed without a frame
     UINT width = 0, height = 0;
     if (SUCCEEDED(hr)) hr = frame->GetSize(&width, &height);
     if (SUCCEEDED(hr) && !WithinDecodeCap(width, height)) hr = E_INVALIDARG;
@@ -1079,8 +1142,15 @@ static int DecodeThumbnailWic(const wchar_t* path, std::uint32_t maxWidth, std::
 
 // Explorer tab thumbnails, every format: JPEG (libjpeg-turbo), WebP (libwebp scaled decode) and the WIC route above.
 // 0 = not handled here (the caller uses its general decoder).
-extern "C" __declspec(dllexport) int __cdecl GlideDecodeThumbnailW(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight,
-                                                                   GlideDecodedImage* image)
+static int GlideDecodeThumbnailWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
+extern "C" __declspec(dllexport) int __cdecl GlideDecodeThumbnailW(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image)
+{
+    return GLIDE_GUARDED(0, GlideDecodeThumbnailWUnguarded(path, maxWidth, maxHeight, image));
+}
+
+static int GlideDecodeThumbnailWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image)
 {
     if (!path || !image || maxWidth == 0 || maxHeight == 0) return 0;
     *image = {};
@@ -1180,15 +1250,30 @@ static int DecodeShellPreviewBoundedW(const wchar_t* path, std::uint32_t maxWidt
     return ok;
 }
 
+static int GlideDecodeShellPreviewWUnguarded(const wchar_t* path, std::uint32_t maxLongestSide, GlideDecodedImage* image);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
 extern "C" __declspec(dllexport) int __cdecl GlideDecodeShellPreviewW(const wchar_t* path, std::uint32_t maxLongestSide, GlideDecodedImage* image)
+{
+    return GLIDE_GUARDED(0, GlideDecodeShellPreviewWUnguarded(path, maxLongestSide, image));
+}
+
+static int GlideDecodeShellPreviewWUnguarded(const wchar_t* path, std::uint32_t maxLongestSide, GlideDecodedImage* image)
 {
     maxLongestSide = std::clamp<std::uint32_t>(maxLongestSide ? maxLongestSide : 2048u, 64u, 8192u);
     return DecodeShellPreviewBoundedW(path, maxLongestSide, maxLongestSide,
         static_cast<SIIGBF>(SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK), image);
 }
 
-extern "C" __declspec(dllexport) int __cdecl GlideDecodeShellCachedPreviewW(const wchar_t* path, std::uint32_t maxWidth,
-                                                                             std::uint32_t maxHeight, GlideDecodedImage* image)
+static int GlideDecodeShellCachedPreviewWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
+extern "C" __declspec(dllexport) int __cdecl GlideDecodeShellCachedPreviewW(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image)
+{
+    return GLIDE_GUARDED(0, GlideDecodeShellCachedPreviewWUnguarded(path, maxWidth, maxHeight, image));
+}
+
+static int GlideDecodeShellCachedPreviewWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image)
 {
     // INCACHEONLY guarantees this path never invokes the registered thumbnail extractor. With
     // THUMBNAILONLY it also cannot silently substitute a generic file icon on a cache miss.
@@ -1344,7 +1429,7 @@ namespace
         ComPtr<IWICBitmapDecoder> decoder;
         ComPtr<IWICBitmapFrameDecode> source;
         if (FAILED(factory->CreateDecoderFromFilename(sourcePath, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) ||
-            FAILED(decoder->GetFrame(0, &source)))
+            FAILED(decoder->GetFrame(0, &source)) || !source)
             return;
 
         if ((flags & EncodeCopyIcc) && format != EncodeGif && format != EncodeBmp)
@@ -1720,7 +1805,15 @@ bool GlideWithinDecodeCap(std::uint64_t width, std::uint64_t height) { return Wi
 
 // 5.0.7 diagnostics/tests: 1 when the libjpeg-turbo path accepts this JPEG (CMYK, 12-bit etc. return 0 = WIC).
 // Tests: 1 when the progressive JPEG's DC scan alone decodes to a 1/8 picture (no orientation applied).
+static int GlideJpegProgressiveDcWUnguarded(const wchar_t* path, GlideDecodedImage* image);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
 extern "C" __declspec(dllexport) int __cdecl GlideJpegProgressiveDcW(const wchar_t* path, GlideDecodedImage* image)
+{
+    return GLIDE_GUARDED(0, GlideJpegProgressiveDcWUnguarded(path, image));
+}
+
+static int GlideJpegProgressiveDcWUnguarded(const wchar_t* path, GlideDecodedImage* image)
 {
     if (!path || !image) return 0;
     *image = {};
@@ -1728,7 +1821,15 @@ extern "C" __declspec(dllexport) int __cdecl GlideJpegProgressiveDcW(const wchar
 }
 
 // 5.2.0 tests: Glide's own DC-only reader on a JPEG in memory (no orientation); 1 = decoded.
+static int GlideJpegDcOnlyMemoryUnguarded(const std::uint8_t* data, std::uint64_t size, GlideDecodedImage* image);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
 extern "C" __declspec(dllexport) int __cdecl GlideJpegDcOnlyMemory(const std::uint8_t* data, std::uint64_t size, GlideDecodedImage* image)
+{
+    return GLIDE_GUARDED(0, GlideJpegDcOnlyMemoryUnguarded(data, size, image));
+}
+
+static int GlideJpegDcOnlyMemoryUnguarded(const std::uint8_t* data, std::uint64_t size, GlideDecodedImage* image)
 {
     if (!data || !image || size == 0 || size > 0x7FFFFFFF) return 0;
     *image = {};
@@ -1747,7 +1848,15 @@ extern "C" __declspec(dllexport) int __cdecl GlideJpegDcOnlyMemory(const std::ui
 // 5.2.0 tests: the route the last Explorer JPEG thumbnail decode took on the calling thread (see g_lastJpegThumbnailRoute).
 extern "C" __declspec(dllexport) int __cdecl GlideJpegLastThumbnailRoute() { return g_lastJpegThumbnailRoute; }
 
+static int GlideJpegTurboAcceptsWUnguarded(const wchar_t* path);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
 extern "C" __declspec(dllexport) int __cdecl GlideJpegTurboAcceptsW(const wchar_t* path)
+{
+    return GLIDE_GUARDED(0, GlideJpegTurboAcceptsWUnguarded(path));
+}
+
+static int GlideJpegTurboAcceptsWUnguarded(const wchar_t* path)
 {
     return GlideTurboAccepts(path) ? 1 : 0;
 }
@@ -1777,7 +1886,15 @@ struct GlideTiffPlanInfo
     std::uint32_t levelWidth, levelHeight, reduction, levels, flags;
 };
 
+static int GlideTiffPlanWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideTiffPlanInfo* info);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
 extern "C" __declspec(dllexport) int __cdecl GlideTiffPlanW(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideTiffPlanInfo* info)
+{
+    return GLIDE_GUARDED(0, GlideTiffPlanWUnguarded(path, maxWidth, maxHeight, info));
+}
+
+static int GlideTiffPlanWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideTiffPlanInfo* info)
 {
     if (!path || !info) return 0;
     *info = {};
@@ -1785,7 +1902,15 @@ extern "C" __declspec(dllexport) int __cdecl GlideTiffPlanW(const wchar_t* path,
 }
 
 // 5.2.0 tests/diagnostics: the native TIFF reader's bounded decode (0 x 0 = full size) even for files WIC would normally decode.
+static int GlideTiffDecodeOwnWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
 extern "C" __declspec(dllexport) int __cdecl GlideTiffDecodeOwnW(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image)
+{
+    return GLIDE_GUARDED(0, GlideTiffDecodeOwnWUnguarded(path, maxWidth, maxHeight, image));
+}
+
+static int GlideTiffDecodeOwnWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image)
 {
     if (!path || !image) return 0;
     *image = {};

@@ -96,6 +96,14 @@ internal static class ThumbnailDecode
     /// </summary>
     internal static Bitmap? DecodeUncached(string path, int width, byte[]? bytes, int length)
     {
+        // 5.2.4 (issue #7): a file that ended Glide before keeps its glyph instead of ending it again (DecodeCrashGuard).
+        using var crashGuard = DecodeCrashGuard.Enter(path, "thumbnail");
+        if (crashGuard.Skip) return null;
+        return DecodeUncachedCore(path, width, bytes, length);
+    }
+
+    private static Bitmap? DecodeUncachedCore(string path, int width, byte[]? bytes, int length)
+    {
         var route = ThumbnailRoutes.RouteFor(path);
         switch (route)
         {

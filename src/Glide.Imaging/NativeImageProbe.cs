@@ -14,6 +14,8 @@ public static partial class NativeImageProbe
         if (!OperatingSystem.IsWindows()) return false;
         try
         {
+            using var crashGuard = DecodeCrashGuard.Enter(path, "probe");
+            if (crashGuard.Skip) return false;
             return GlideProbeImageW(path, out info) == 1;
         }
         catch (DllNotFoundException) { return false; }

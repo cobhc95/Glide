@@ -55,6 +55,7 @@ public partial class MainWindow
         }
         var entry = _pendingDeletes.Enqueue(oldPath);
         if (entry is null) return;   // already waiting for its deletion
+        _deleteUndo.PushPending(entry.Id, oldPath, DateTime.UtcNow);
         _diagnostics.Write("file", "permanent_delete_pending", new { path = oldPath, delayMs = PendingDeleteDelayMs });
         _ = RunPendingDeleteTimerAsync(entry.Id);
         var tabId = (_workspace.Active as ImageTabState)?.Id;
@@ -122,7 +123,7 @@ public partial class MainWindow
     }
 
     /// <summary>Puts a file that is no longer hidden back into the open folder list and the Explorer listing.</summary>
-    private void RestoreToLists(string path)
+    private void RestoreToLists(string path, bool refreshExplorer = true)
     {
         try
         {
@@ -132,7 +133,7 @@ public partial class MainWindow
                 NotifyViewerStatusChanged();
         }
         catch { /* the list is rebuilt on the next folder change */ }
-        RefreshExplorerListingFor(Path.GetDirectoryName(path));
+        if (refreshExplorer) RefreshExplorerListingFor(Path.GetDirectoryName(path));
     }
 
     private void RefreshExplorerListingFor(string? folder)
@@ -186,11 +187,11 @@ public partial class MainWindow
     }
 
     /// <summary>A short message in the same stack (a delete that was skipped or failed); it removes itself.</summary>
-    private void ShowPendingDeleteInfo(string message)
+    private Border ShowPendingDeleteInfo(string message, bool error = true)
     {
         var visual = new Border
         {
-            Background = new SolidColorBrush(Color.Parse("#EB15191E")), BorderBrush = new SolidColorBrush(Color.Parse("#FFE05050")),
+            Background = new SolidColorBrush(Color.Parse("#EB15191E")), BorderBrush = new SolidColorBrush(Color.Parse(error ? "#FFE05050" : "#FF5BB7F5")),
             BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 8),
             Child = new TextBlock { Text = message, FontSize = 13, Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap, MaxWidth = 380 }
         };
@@ -201,6 +202,7 @@ public partial class MainWindow
             PendingDeleteNotices.Children.Remove(visual);
             PositionPendingDeleteNotices();
         }), TaskScheduler.Default);
+        return visual;
     }
 
     private void RemovePendingDeleteNotice(Guid id)

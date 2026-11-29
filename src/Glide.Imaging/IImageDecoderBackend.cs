@@ -81,6 +81,14 @@ public sealed class AvaloniaImageDecoderBackend : IImageDecoderBackend, IPathOpt
 
     public Bitmap DecodeFull(Stream stream, string? sourcePath)
     {
+        // 5.2.4 (issue #7): a file that ended Glide before is not decoded again (DecodeCrashGuard).
+        using var crashGuard = DecodeCrashGuard.Enter(sourcePath, "view");
+        if (crashGuard.Skip) throw new InvalidDataException(DecodeCrashGuard.SkippedMessage);
+        return DecodeFullCore(stream, sourcePath);
+    }
+
+    private Bitmap DecodeFullCore(Stream stream, string? sourcePath)
+    {
         // Vector SVG is resolution independent and has no raster "full" decode; render it.
         if (SvgDecoder.IsSvgPath(sourcePath) && SvgDecoder.TryDecode(sourcePath!, 0, out var svgFull) && svgFull is not null)
         {
@@ -162,6 +170,13 @@ public sealed class AvaloniaImageDecoderBackend : IImageDecoderBackend, IPathOpt
     }
 
     public Bitmap DecodePreview(Stream stream, ImageDimensions source, int longestSide, BitmapInterpolationMode interpolationMode, string? sourcePath)
+    {
+        using var crashGuard = DecodeCrashGuard.Enter(sourcePath, "view");
+        if (crashGuard.Skip) throw new InvalidDataException(DecodeCrashGuard.SkippedMessage);
+        return DecodePreviewCore(stream, source, longestSide, interpolationMode, sourcePath);
+    }
+
+    private Bitmap DecodePreviewCore(Stream stream, ImageDimensions source, int longestSide, BitmapInterpolationMode interpolationMode, string? sourcePath)
     {
         // Vector SVG renders directly at the requested preview resolution.
         if (SvgDecoder.IsSvgPath(sourcePath) && SvgDecoder.TryDecode(sourcePath!, longestSide, out var svgPreview) && svgPreview is not null)
@@ -246,6 +261,14 @@ public sealed class AvaloniaImageDecoderBackend : IImageDecoderBackend, IPathOpt
     }
 
     private static PathPreviewDecodeResult? TryDecodePreviewFromPathCore(
+        string path, ImageDimensions source, int maxWidth, int maxHeight, bool progressiveColorFirstPreview)
+    {
+        using var crashGuard = DecodeCrashGuard.Enter(path, "view");
+        if (crashGuard.Skip) throw new InvalidDataException(DecodeCrashGuard.SkippedMessage);
+        return TryDecodePreviewFromPathGuarded(path, source, maxWidth, maxHeight, progressiveColorFirstPreview);
+    }
+
+    private static PathPreviewDecodeResult? TryDecodePreviewFromPathGuarded(
         string path, ImageDimensions source, int maxWidth, int maxHeight, bool progressiveColorFirstPreview)
     {
         // Vector SVG renders at the requested preview resolution.

@@ -135,7 +135,11 @@ public partial class MainWindow
                 if (p.Total > 0 && !string.IsNullOrEmpty(p.CurrentName))
                     ShowExplorerMessage($"{p.Verb} {Math.Min(p.Done + 1, p.Total)} of {p.Total}: {p.CurrentName}");
             });
+            var startedUtc = DateTime.UtcNow;
             var result = await ExplorerFileOperations.DeleteAsync(selected.Select(e => e.Path).ToList(), permanent, progress);
+            // One Explorer delete (however many items) is one undo step. Permanent deletes cannot come back.
+            if (!permanent && result.Deleted.Count > 0)
+                _deleteUndo.PushRecycled(result.Deleted, startedUtc, DeleteUndoWhereExplorerPrefix + ExplorerCurrentFolder);
             _explorerCutPaths.ExceptWith(result.Deleted);
             if (ExplorerCurrentFolder is { } folder)
             {
@@ -147,7 +151,7 @@ public partial class MainWindow
                     SelectBrowserIndex(Math.Min(firstIndex, _browserEntries.Count - 1), false, false, true);
             }
             ShowExplorerMessage(result.Errors.Count == 0
-                ? $"Deleted {result.Deleted.Count} item{(result.Deleted.Count == 1 ? "" : "s")}"
+                ? $"Deleted {result.Deleted.Count} item{(result.Deleted.Count == 1 ? "" : "s")}{(permanent ? "" : ". Ctrl+Z to undo")}"
                 : $"Deleted {result.Deleted.Count}, {result.Errors.Count} failed: {result.Errors[0].Message}", isError: result.Errors.Count > 0);
             if (result.Errors.Count > 0)
                 await ExplorerShowErrorAsync("Delete", string.Join("\n", result.Errors.Take(8).Select(er => er.Message)));

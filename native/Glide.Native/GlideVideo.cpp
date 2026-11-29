@@ -10,6 +10,7 @@
 // Files are opened with FILE_SHARE_DELETE so a playing overlay never blocks deleting or moving the
 // user's video (the same invariant every Glide image read follows).
 
+#include "GlideGuard.h"
 #include <windows.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -398,7 +399,15 @@ namespace
 }
 
 // backendKind is kept for ABI stability; only 0 (Media Foundation) exists.
+static int GlideVideoOpenExWUnguarded(const wchar_t* path, int backendKind, void** handle);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
 extern "C" __declspec(dllexport) int __cdecl GlideVideoOpenExW(const wchar_t* path, int backendKind, void** handle)
+{
+    return GLIDE_GUARDED(static_cast<int>(E_FAIL), GlideVideoOpenExWUnguarded(path, backendKind, handle));
+}
+
+static int GlideVideoOpenExWUnguarded(const wchar_t* path, int backendKind, void** handle)
 {
     if (!path || !handle) return E_POINTER;
     *handle = nullptr;
@@ -446,7 +455,15 @@ extern "C" __declspec(dllexport) void __cdecl GlideVideoClose(void* handle)
     delete AsBackend(handle);
 }
 
+static int GlideVideoGetInfoUnguarded(void* handle, GlideVideoInfo* info);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
 extern "C" __declspec(dllexport) int __cdecl GlideVideoGetInfo(void* handle, GlideVideoInfo* info)
+{
+    return GLIDE_GUARDED(static_cast<int>(E_FAIL), GlideVideoGetInfoUnguarded(handle, info));
+}
+
+static int GlideVideoGetInfoUnguarded(void* handle, GlideVideoInfo* info)
 {
     if (!handle || !info) return E_POINTER;
     std::memset(info, 0, sizeof(*info));
@@ -471,9 +488,15 @@ extern "C" __declspec(dllexport) int __cdecl GlideVideoSetLoop(void* handle, int
 
 // Copies the current frame, scaled to width x height, into a top-down opaque BGRA buffer.
 // Returns 1 when a new frame was written, 0 when no new frame is available, or a failed HRESULT.
-extern "C" __declspec(dllexport) int __cdecl GlideVideoReadFrame(void* handle, std::uint8_t* destination,
-                                                                 std::int32_t width, std::int32_t height, std::int32_t stride,
-                                                                 std::int32_t force)
+static int GlideVideoReadFrameUnguarded(void* handle, std::uint8_t* destination, std::int32_t width, std::int32_t height, std::int32_t stride, std::int32_t force);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
+extern "C" __declspec(dllexport) int __cdecl GlideVideoReadFrame(void* handle, std::uint8_t* destination, std::int32_t width, std::int32_t height, std::int32_t stride, std::int32_t force)
+{
+    return GLIDE_GUARDED(static_cast<int>(E_FAIL), GlideVideoReadFrameUnguarded(handle, destination, width, height, stride, force));
+}
+
+static int GlideVideoReadFrameUnguarded(void* handle, std::uint8_t* destination, std::int32_t width, std::int32_t height, std::int32_t stride, std::int32_t force)
 {
     if (!handle || !destination) return E_POINTER;
     if (width <= 0 || height <= 0 || width > 8192 || height > 8192 || stride < width * 4) return E_INVALIDARG;

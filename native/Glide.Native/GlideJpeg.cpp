@@ -1,4 +1,5 @@
 // 5.0.7 libjpeg-turbo JPEG path. See GlideJpeg.h and docs/perf/benchmark-report-5.0.7.md section 6.
+#include "GlideGuard.h"
 #include "GlideJpeg.h"
 #include "GlideJpegLib.h"
 #include "GlideCmyk.h"
@@ -485,7 +486,7 @@ bool DecodeFrame(tjhandle handle, const Input& in, const Header& hdr, std::uint8
             good = false;
     };
     std::vector<std::thread> workers;
-    try { for (unsigned b = 1; b < bands; ++b) workers.emplace_back(run, b); }
+    try { for (unsigned b = 1; b < bands; ++b) workers.emplace_back([&run, &good](unsigned i) { if (!GlideGuardedCall(run, i)) good = false; }, b); }
     catch (...) { good = false; }
     run(0);
     for (auto& w : workers) w.join();

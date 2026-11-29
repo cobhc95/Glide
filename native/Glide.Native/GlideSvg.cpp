@@ -6,6 +6,7 @@
 //
 // A software (WARP) Direct3D 11 device is used on purpose: it needs no GPU, works in remote sessions and on servers, and the
 // tile is tiny. Output: premultiplied BGRA, allocated with CoTaskMemAlloc (free with GlideFreeImageBuffer).
+#include "GlideGuard.h"
 #include <windows.h>
 #include <objbase.h>
 #include <d3d11.h>
@@ -40,8 +41,15 @@ void SafeRelease(T*& pointer)
 }
 } // namespace
 
-extern "C" __declspec(dllexport) int __cdecl GlideRenderSvgBuffer(const std::uint8_t* data, std::uint32_t size, float intrinsicWidth,
-                                                                  float intrinsicHeight, std::uint32_t maxLongestSide, SvgDecodedImage* image)
+static int GlideRenderSvgBufferUnguarded(const std::uint8_t* data, std::uint32_t size, float intrinsicWidth, float intrinsicHeight, std::uint32_t maxLongestSide, SvgDecodedImage* image);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
+extern "C" __declspec(dllexport) int __cdecl GlideRenderSvgBuffer(const std::uint8_t* data, std::uint32_t size, float intrinsicWidth, float intrinsicHeight, std::uint32_t maxLongestSide, SvgDecodedImage* image)
+{
+    return GLIDE_GUARDED(0, GlideRenderSvgBufferUnguarded(data, size, intrinsicWidth, intrinsicHeight, maxLongestSide, image));
+}
+
+static int GlideRenderSvgBufferUnguarded(const std::uint8_t* data, std::uint32_t size, float intrinsicWidth, float intrinsicHeight, std::uint32_t maxLongestSide, SvgDecodedImage* image)
 {
     if (!image) return 0;
     *image = {};

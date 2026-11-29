@@ -11,6 +11,7 @@
 // Rendering uses a software (WARP) Direct3D 11 device like GlideSvg.cpp: it needs no GPU and works in remote sessions. The
 // page is drawn on an opaque white background. Output: premultiplied BGRA, allocated with CoTaskMemAlloc (free it with
 // GlideFreeImageBuffer).
+#include "GlideGuard.h"
 #include <windows.h>
 #include <objbase.h>
 #include <roapi.h>
@@ -132,13 +133,34 @@ HRESULT WaitForOperation(IUnknown* operation, DWORD timeoutMs)
 }
 } // namespace
 
-extern "C" __declspec(dllexport) int __cdecl GlidePdfRenderPage(const std::uint8_t* data, std::uint32_t size, std::uint32_t pageIndex,
-                                                                std::uint32_t destWidth, std::uint32_t destHeight,
-                                                                PdfDecodedImage* image, PdfPageInfo* info)
+static int GlidePdfRenderPageUnguarded(const std::uint8_t* data, std::uint32_t size, std::uint32_t pageIndex, std::uint32_t destWidth, std::uint32_t destHeight, float fitScale, std::uint32_t fitMaxSide, PdfDecodedImage* image, PdfPageInfo* info);
+
+// 5.2.4: runs under the fault guard (GlideGuard.h).
+extern "C" __declspec(dllexport) int __cdecl GlidePdfRenderPage(const std::uint8_t* data, std::uint32_t size, std::uint32_t pageIndex, std::uint32_t destWidth, std::uint32_t destHeight, PdfDecodedImage* image, PdfPageInfo* info)
+{
+    return GLIDE_GUARDED(0, GlidePdfRenderPageUnguarded(data, size, pageIndex, destWidth, destHeight, 0.0f, 0, image, info));
+}
+
+// 5.2.4: one call instead of two for a page whose size the caller does not know yet (an Explorer tile): destWidth x destHeight is
+// a box, and the page is drawn at fitScale pixels per device-independent pixel, reduced to fit the box and fitMaxSide (the managed
+// PdfPageRenderer.ComputeSize rule). The document is read and parsed once.
+extern "C" __declspec(dllexport) int __cdecl GlidePdfRenderPageFit(const std::uint8_t* data, std::uint32_t size, std::uint32_t pageIndex,
+                                                                   std::uint32_t boxWidth, std::uint32_t boxHeight, float fitScale,
+                                                                   std::uint32_t fitMaxSide, PdfDecodedImage* image, PdfPageInfo* info)
+{
+    if (!(fitScale > 0.0f) || fitMaxSide == 0 || boxWidth == 0 || boxHeight == 0) return kStatusFailed;
+    return GLIDE_GUARDED(0, GlidePdfRenderPageUnguarded(data, size, pageIndex, boxWidth, boxHeight, fitScale, fitMaxSide, image, info));
+}
+
+static int GlidePdfRenderPageUnguarded(const std::uint8_t* data, std::uint32_t size, std::uint32_t pageIndex, std::uint32_t destWidth, std::uint32_t destHeight, float fitScale, std::uint32_t fitMaxSide, PdfDecodedImage* image, PdfPageInfo* info)
 {
     if (image) *image = {};
     if (info) *info = {};
     if (!image || !info || !data || size < 8) return kStatusFailed;
+    // 5.2.4 (issue #7): a PDF that recurses without end (a tiling pattern painted with itself) overflows the stack inside the
+    // engine. Exception handling then needs stack of its own; without a guaranteed reserve the second overflow ends the process.
+    ULONG guarantee = 256 * 1024;
+    SetThreadStackGuarantee(&guarantee);
     if (destWidth > kMaxSide || destHeight > kMaxSide) return kStatusFailed;
     const Api& api = GetApi();
     if (!api.ok) return kStatusFailed;
@@ -205,6 +227,20 @@ extern "C" __declspec(dllexport) int __cdecl GlidePdfRenderPage(const std::uint8
             info->height = pageSize.Height;
         }
         if (destWidth == 0 || destHeight == 0) { status = kStatusOk; goto cleanup; } // size and page count only
+        if (fitScale > 0.0f)
+        {
+            // The box becomes the destination: the page at fitScale, reduced to fit the box and the longest-side limit.
+            const double w = info->width, h = info->height;
+            double scale = std::min<double>(fitScale, std::min(destWidth / w, destHeight / h));
+            scale = std::min(scale, static_cast<double>(fitMaxSide) / std::max(w, h));
+            const auto side = [&](double length)
+            {
+                const double rounded = std::round(length * scale);
+                return static_cast<std::uint32_t>(std::clamp(rounded, 1.0, static_cast<double>(std::min<std::uint32_t>(fitMaxSide, kMaxSide))));
+            };
+            destWidth = side(w);
+            destHeight = side(h);
+        }
 
         {
             D3D_FEATURE_LEVEL level{};

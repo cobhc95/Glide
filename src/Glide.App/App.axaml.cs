@@ -201,8 +201,16 @@ public partial class App : Application
         // unrecoverable process states are allowed to propagate.
         Dispatcher.UIThread.UnhandledException += (_, e) =>
         {
-            var fatal = e.Exception is OutOfMemoryException or InsufficientExecutionStackException;
+            // 5.2.4 (issue #7): one OutOfMemoryException is a large allocation that did not fit (a picture, a tile, a buffer sized
+            // from a file), not a broken process: the request is dropped and Glide keeps running. Only a burst of them ends it.
+            var fatal = e.Exception switch
+            {
+                OutOfMemoryException or InsufficientExecutionStackException => UiResourceFailures.CountAndIsBurst(),
+                _ => false,
+            };
             Glide.Diagnostics.Runtime.LiveDiagnosticTrace.WriteException("ui", "dispatcher_unhandled_exception", e.Exception, new { handled = !fatal });
+            if (e.Exception is OutOfMemoryException or InsufficientExecutionStackException)
+                Program.AppendCrashLog(fatal ? "ui_out_of_memory_fatal" : "ui_out_of_memory_recovered", e.Exception.ToString());
             if (!fatal) e.Handled = true;
         };
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
@@ -506,6 +514,25 @@ public partial class App : Application
             {
                 ShutdownApplication("tray_exit_standby");
             }
+        }
+    }
+}
+
+/// <summary>Counts out-of-memory failures on the UI thread: more than <see cref="BurstLimit"/> within <see cref="BurstWindow"/> is a process that cannot recover.</summary>
+internal static class UiResourceFailures
+{
+    internal const int BurstLimit = 5;
+    internal static readonly TimeSpan BurstWindow = TimeSpan.FromSeconds(30);
+    private static readonly Queue<DateTime> Recent = new();
+
+    internal static bool CountAndIsBurst()
+    {
+        lock (Recent)
+        {
+            var now = DateTime.UtcNow;
+            Recent.Enqueue(now);
+            while (Recent.Count > 0 && now - Recent.Peek() > BurstWindow) Recent.Dequeue();
+            return Recent.Count > BurstLimit;
         }
     }
 }

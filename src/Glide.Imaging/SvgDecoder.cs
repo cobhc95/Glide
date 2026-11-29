@@ -28,6 +28,14 @@ public static class SvgDecoder
 
     public static bool TryDecode(string path, int maxLongestSide, out Bitmap? bitmap)
     {
+        // 5.2.4 (issue #7): Svg.Skia recurses over the document; on its own large stack a deep drawing cannot end the process.
+        var decoded = SvgSafety.RunOnLargeStack(() => TryDecodeCore(path, maxLongestSide, out var b) ? b : null);
+        bitmap = decoded;
+        return decoded is not null;
+    }
+
+    private static bool TryDecodeCore(string path, int maxLongestSide, out Bitmap? bitmap)
+    {
         bitmap = null;
         try
         {
@@ -70,6 +78,13 @@ public static class SvgDecoder
     }
 
     public static bool TryProbeDimensions(string path, out ImageDimensions dimensions)
+    {
+        var probed = SvgSafety.RunOnLargeStack(() => TryProbeDimensionsCore(path, out var d) ? (ImageDimensions?)d : null);
+        dimensions = probed ?? default;
+        return probed is not null;
+    }
+
+    private static bool TryProbeDimensionsCore(string path, out ImageDimensions dimensions)
     {
         dimensions = default;
         try
@@ -138,6 +153,8 @@ public static class SvgDecoder
     /// </summary>
     private static SKPicture? LoadWithoutExternalImages(SKSvg svg, Stream stream)
     {
+        // 5.2.4: too deep, self-referencing or exploding documents never reach the recursive parser and renderer (SvgSafety).
+        if (!SvgSafety.Check(stream, out _)) return null;
         var document = Svg.Model.SvgExtensions.Open(stream, null);
         if (document is null) return null;
         RemoveExternalImageReferences(document);
