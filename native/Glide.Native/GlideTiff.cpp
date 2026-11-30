@@ -942,6 +942,8 @@ bool DecodeUnit(const LevelJob& job, u64 unit, Scratch& s, unsigned innerThreads
         }
     };
     // A strip that is the whole image (or a few huge strips) cannot be spread over the units: spread its rows instead.
+    GlideHelperThreads innerHelpers(innerThreads > 1 && static_cast<u64>(rows) * uw >= 1'000'000ull ? innerThreads - 1 : 0); // 5.2.5
+    innerThreads = 1 + innerHelpers.granted;
     if (innerThreads > 1 && static_cast<u64>(rows) * uw >= 1'000'000ull)
     {
         const u32 k = job.k;
@@ -989,6 +991,8 @@ bool DecodeLevel(const LevelJob& job, unsigned maxThreads)
     const u64 pixels = static_cast<u64>(ifd.w) * ifd.h;
     unsigned threads = 1;
     if (groups > 1 && pixels >= 1'000'000ull) threads = static_cast<unsigned>(std::min<u64>(groups, maxThreads));
+    GlideHelperThreads helpers(threads - 1); // 5.2.5: process-wide budget (GlideGuard.h); the work counter hands out every group anyway
+    threads = 1 + helpers.granted;
     const unsigned inner = (groups < maxThreads && pixels >= 1'000'000ull) ? std::max(1u, maxThreads / static_cast<unsigned>(std::max<u64>(1, groups))) : 1u;
     std::atomic<u64> nextGroup{ 0 };
     std::atomic<bool> ok{ true };

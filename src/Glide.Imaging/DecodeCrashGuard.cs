@@ -49,7 +49,20 @@ public static partial class DecodeCrashGuard
     internal static readonly TimeSpan EntryLifetime = TimeSpan.FromDays(60);
     private const int Magic = 0x4A444C47; // "GLDJ"
     private const int SlotFree = 0, SlotBusy = 1, SlotBusySuspect = 2;
-    private const int HeaderCleanOffset = 8, HeaderStartTicksOffset = 16;
+    private const int HeaderCleanOffset = 8, HeaderStartTicksOffset = 16, HeaderLastActivityOffset = 24;
+
+    /// <summary>
+    /// 5.2.5: decodes that finished most recently, in a ring after the slots (a fault on a thread Glide does not own can come a moment
+    /// after the decode that caused it ended: a Windows Runtime load or a rasteriser thread still running). Each entry: the UTC ticks it
+    /// ended (8 bytes), its kind (1), the path length (2 at offset 10) and the path (UTF-16 from offset 12).
+    /// </summary>
+    internal const int RecentCount = 16;
+    internal const int RecentBytes = 2048;
+    internal const int MaxRecentPathChars = (RecentBytes - 12) / 2;
+    /// <summary>A finished decode is reported as "recent" when it ended this long before the last decode activity of the session.</summary>
+    internal static readonly TimeSpan RecentWindow = TimeSpan.FromSeconds(10);
+    internal const int JournalBytes = HeaderBytes + SlotCount * SlotBytes + RecentCount * RecentBytes;
+    private static int _recentNext = -1;
 
     private static readonly object Gate = new();
     private static readonly ConcurrentDictionary<string, Entry> Entries = new(StringComparer.OrdinalIgnoreCase);
@@ -59,6 +72,9 @@ public static partial class DecodeCrashGuard
     private static MemoryMappedFile? _map;
     private static MemoryMappedViewAccessor? _view;
     private static unsafe byte* _base;
+    // 5.2.5: decode threads writing into the mapped journal right now; Shutdown unmaps it only when none is (else it keeps the view:
+    // unmapping under a writer was an access violation at exit).
+    private static int _journalWriters;
     private static long _slotMask;
     private static int _nativeFaultsAvailable = 1;
     private static int _saveQueued;
@@ -95,8 +111,9 @@ public static partial class DecodeCrashGuard
                 LoadStore(root);
                 var report = ReadEndedSessions(root);
                 SaveStore(root);
-                LastStartupReport = report;
-                if (report is not null) AppendCrashLog(root, "previous_session_ended_while_decoding", versionTag, report);
+                LastStartupReport = report?.Text;
+                if (report is { } ended)
+                    AppendCrashLog(root, ended.WhileDecoding ? "previous_session_ended_while_decoding" : "previous_session_ended_unexpectedly", versionTag, ended.Text);
                 OpenJournal(root);
                 Volatile.Write(ref _root, root);
             }
@@ -119,10 +136,16 @@ public static partial class DecodeCrashGuard
                 _view?.Flush();
             }
             catch { /* the journal is evidence only */ }
-            try { _view?.SafeMemoryMappedViewHandle.ReleasePointer(); } catch { /* already released */ }
-            _base = null;
-            _view?.Dispose();
-            _map?.Dispose();
+            _base = null; // new writers see no journal from here on
+            var spin = new SpinWait();
+            var waitUntil = Environment.TickCount64 + 200;
+            while (Volatile.Read(ref _journalWriters) != 0 && Environment.TickCount64 < waitUntil) spin.SpinOnce();
+            if (Volatile.Read(ref _journalWriters) == 0)
+            {
+                try { _view?.SafeMemoryMappedViewHandle.ReleasePointer(); } catch { /* already released */ }
+                _view?.Dispose();
+                _map?.Dispose();
+            }
             _view = null;
             _map = null;
             try { if (_journalPath is not null) File.Delete(_journalPath); } catch { /* a clean journal left behind is ignored */ }
@@ -139,6 +162,7 @@ public static partial class DecodeCrashGuard
         SuspectWait = TimeSpan.FromSeconds(15);
         NativeFaultOverrideForTests = null;
         Interlocked.Exchange(ref _slotMask, 0);
+        Interlocked.Exchange(ref _recentNext, -1);
     }
 
     /// <summary>True when <paramref name="path"/> (this version of it) is skipped after it ended or faulted a decode.</summary>
@@ -323,39 +347,80 @@ public static partial class DecodeCrashGuard
 
     // ------------------------------------------------------------------ journals of earlier sessions -----------
 
-    /// <summary>Reads the journals left by processes that are gone; returns the crash.log text, or null when they ended cleanly.</summary>
-    private static string? ReadEndedSessions(string root)
+    /// <summary>What <see cref="ReadEndedSessions"/> found: the crash.log text, and whether a decode was running when the session ended.</summary>
+    private readonly record struct EndedSessionReport(string Text, bool WhileDecoding);
+
+    /// <summary>
+    /// Reads the journals left by processes that are gone; returns the crash.log text, or null when they ended cleanly.
+    /// 5.2.5: a session that ended without a clean exit is reported even when no decode was running ("previous_session_ended_unexpectedly":
+    /// the reporter of issue #7 had nothing in crash.log), and the decodes that finished in its last <see cref="RecentWindow"/> are
+    /// listed as "recent" for reference. Recent files are never made suspects or skipped: they finished.
+    /// </summary>
+    private static EndedSessionReport? ReadEndedSessions(string root)
     {
         StringBuilder? report = null;
+        var whileDecoding = false;
         foreach (var file in Directory.EnumerateFiles(root, JournalPrefix + "*.bin"))
         {
-            if (!TryReadJournal(file, out var pid, out var startTicks, out var clean, out var running, out var unreadable))
+            if (!TryReadJournal(file, out var journal, out var unreadable))
             {
                 if (!unreadable) TryDelete(file); // not a journal; one that cannot be read belongs to a running Glide
                 continue;
             }
-            if (pid != Environment.ProcessId && IsAlive(pid, startTicks)) continue; // another Glide window is running
+            if (journal.Pid != Environment.ProcessId && IsAlive(journal.Pid, journal.StartTicks)) continue; // another Glide window is running
             TryDelete(file);
-            if (clean || running.Count == 0) continue;
+            if (journal.Clean) continue;
 
-            var distinct = running.GroupBy(r => r.Path, StringComparer.OrdinalIgnoreCase)
-                .Select(g => (Path: g.Key, Kind: g.Any(r => r.Kind == "pdf") ? "pdf" : g.First().Kind, Suspect: g.Any(r => r.Suspect))).ToList();
-            // The Windows PDF engine can overflow its stack on a PDF that recurses without end (fuzz run, issue #7); no handler
-            // survives that. When the process ended while the engine was drawing exactly one document, that document is skipped
-            // at once instead of after a second crash.
-            var enginePdfs = distinct.Count(d => d.Kind == "pdf");
-            report ??= new StringBuilder("Glide ended while it was decoding these files:").AppendLine();
-            foreach (var (path, kind, wasSuspect) in distinct)
+            report ??= new StringBuilder();
+            if (report.Length > 0) report.AppendLine();
+            var running = journal.Running;
+            if (running.Count == 0)
             {
-                var known = Lookup(path);
-                var skip = wasSuspect || known is { State: EntryState.Suspect or EntryState.Skipped } || (kind == "pdf" && enginePdfs == 1);
-                if (skip) Remember(path, EntryState.Skipped, kind, "decoding it ended Glide twice");
-                else Remember(path, EntryState.Suspect, kind, "being decoded when Glide ended");
-                report.Append("  ").Append(kind).Append(": ").Append(path)
-                    .Append(skip ? "  -> skipped from now on (until the file changes)" : "  -> decoded alone next time").AppendLine();
+                report.Append("Glide's previous session ended unexpectedly (it crashed, or Task Manager, Setup or Windows closed it); no file was being decoded.").AppendLine();
+            }
+            else
+            {
+                whileDecoding = true;
+                var distinct = running.GroupBy(r => r.Path, StringComparer.OrdinalIgnoreCase)
+                    .Select(g => (Path: g.Key, Kind: g.Any(r => r.Kind == "pdf") ? "pdf" : g.First().Kind, Suspect: g.Any(r => r.Suspect))).ToList();
+                // The Windows PDF engine can overflow its stack on a PDF that recurses without end (fuzz run, issue #7); no handler
+                // survives that. When the process ended while the engine was drawing exactly one document, that document is skipped
+                // at once instead of after a second crash.
+                var enginePdfs = distinct.Count(d => d.Kind == "pdf");
+                report.Append("Glide ended while it was decoding these files:").AppendLine();
+                foreach (var (path, kind, wasSuspect) in distinct)
+                {
+                    var known = Lookup(path);
+                    var skip = wasSuspect || known is { State: EntryState.Suspect or EntryState.Skipped } || (kind == "pdf" && enginePdfs == 1);
+                    if (skip) Remember(path, EntryState.Skipped, kind, "decoding it ended Glide twice");
+                    else Remember(path, EntryState.Suspect, kind, "being decoded when Glide ended");
+                    report.Append("  ").Append(kind).Append(": ").Append(path)
+                        .Append(skip ? "  -> skipped from now on (until the file changes)" : "  -> decoded alone next time").AppendLine();
+                }
+            }
+            var recent = RecentBefore(journal);
+            if (recent.Count > 0)
+            {
+                report.Append("Decodes that finished in its last ").Append((int)RecentWindow.TotalSeconds)
+                    .Append(" seconds (for reference; not skipped):").AppendLine();
+                foreach (var r in recent)
+                    report.Append("  recent ").Append(r.Kind).Append(": ").Append(r.Path).Append("  (ended ")
+                        .Append(new DateTime(r.EndedUtcTicks, DateTimeKind.Utc).ToString("HH:mm:ss.fff", System.Globalization.CultureInfo.InvariantCulture))
+                        .Append(" UTC)").AppendLine();
             }
         }
-        return report?.ToString().TrimEnd();
+        return report is null ? null : new EndedSessionReport(report.ToString().TrimEnd(), whileDecoding);
+    }
+
+    /// <summary>The recent decodes of a journal that ended within <see cref="RecentWindow"/> before its last decode activity, newest first.</summary>
+    internal static List<RecentDecode> RecentBefore(Journal journal)
+    {
+        if (journal.Recent.Count == 0) return [];
+        var last = Math.Max(journal.LastActivityTicks, journal.Recent.Max(r => r.EndedUtcTicks));
+        var from = last - RecentWindow.Ticks;
+        return journal.Recent.Where(r => r.EndedUtcTicks >= from)
+            .GroupBy(r => r.Path, StringComparer.OrdinalIgnoreCase).Select(g => g.MaxBy(r => r.EndedUtcTicks))
+            .OrderByDescending(r => r.EndedUtcTicks).ToList();
     }
 
     private static bool IsAlive(int pid, long startTicks)
@@ -375,12 +440,25 @@ public static partial class DecodeCrashGuard
 
     internal readonly record struct RunningDecode(string Path, string Kind, bool Suspect);
 
+    /// <summary>5.2.5: a decode that finished shortly before the session ended (the journal's ring).</summary>
+    internal readonly record struct RecentDecode(string Path, string Kind, long EndedUtcTicks);
+
+    /// <summary>What one journal file holds.</summary>
+    internal sealed record Journal(int Pid, long StartTicks, bool Clean, long LastActivityTicks, List<RunningDecode> Running, List<RecentDecode> Recent);
+
     internal static bool TryReadJournal(string file, out int pid, out long startTicks, out bool clean, out List<RunningDecode> running, out bool unreadable)
     {
-        pid = 0;
-        startTicks = 0;
-        clean = false;
-        running = [];
+        var ok = TryReadJournal(file, out var journal, out unreadable);
+        pid = journal?.Pid ?? 0;
+        startTicks = journal?.StartTicks ?? 0;
+        clean = journal?.Clean ?? false;
+        running = journal?.Running ?? [];
+        return ok;
+    }
+
+    internal static bool TryReadJournal(string file, out Journal journal, out bool unreadable)
+    {
+        journal = null!;
         unreadable = false;
         byte[] bytes;
         try
@@ -396,9 +474,11 @@ public static partial class DecodeCrashGuard
             return false;
         }
         if (bytes.Length < HeaderBytes + SlotCount * SlotBytes || BitConverter.ToInt32(bytes, 0) != Magic) return false;
-        pid = BitConverter.ToInt32(bytes, 4);
-        clean = BitConverter.ToInt32(bytes, HeaderCleanOffset) != 0;
-        startTicks = BitConverter.ToInt64(bytes, HeaderStartTicksOffset);
+        var pid = BitConverter.ToInt32(bytes, 4);
+        var clean = BitConverter.ToInt32(bytes, HeaderCleanOffset) != 0;
+        var startTicks = BitConverter.ToInt64(bytes, HeaderStartTicksOffset);
+        var lastActivity = BitConverter.ToInt64(bytes, HeaderLastActivityOffset); // 0 in a 5.2.4 journal
+        var running = new List<RunningDecode>();
         for (var i = 0; i < SlotCount; i++)
         {
             var at = HeaderBytes + i * SlotBytes;
@@ -409,6 +489,19 @@ public static partial class DecodeCrashGuard
             if (chars == 0 || chars > MaxPathChars) continue;
             running.Add(new RunningDecode(Encoding.Unicode.GetString(bytes, at + 8, chars * 2), kind, state == SlotBusySuspect));
         }
+        var recent = new List<RecentDecode>();
+        if (bytes.Length >= JournalBytes) // a 5.2.4 journal has no ring
+        {
+            for (var i = 0; i < RecentCount; i++)
+            {
+                var at = HeaderBytes + SlotCount * SlotBytes + i * RecentBytes;
+                var ended = BitConverter.ToInt64(bytes, at);
+                var chars = BitConverter.ToUInt16(bytes, at + 10);
+                if (ended <= 0 || ended > DateTime.MaxValue.Ticks || chars == 0 || chars > MaxRecentPathChars) continue;
+                recent.Add(new RecentDecode(Encoding.Unicode.GetString(bytes, at + 12, chars * 2), KindName(bytes[at + 8]), ended));
+            }
+        }
+        journal = new Journal(pid, startTicks, clean, lastActivity, running, recent);
         return true;
     }
 
@@ -417,7 +510,7 @@ public static partial class DecodeCrashGuard
     private static unsafe void OpenJournal(string root)
     {
         var path = Path.Combine(root, $"{JournalPrefix}{Environment.ProcessId}.bin");
-        var length = HeaderBytes + SlotCount * SlotBytes;
+        var length = JournalBytes;
         var stream = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
         stream.SetLength(length);
         // Readable by the next start of Glide while this one runs (it checks whether this process is still alive).
@@ -439,6 +532,13 @@ public static partial class DecodeCrashGuard
 
     private static unsafe int ClaimSlot(string path, string kind, bool suspect)
     {
+        Interlocked.Increment(ref _journalWriters);
+        try { return ClaimSlotCore(path, kind, suspect); }
+        finally { Interlocked.Decrement(ref _journalWriters); }
+    }
+
+    private static unsafe int ClaimSlotCore(string path, string kind, bool suspect)
+    {
         var basePointer = _base;
         if (basePointer is null) return -1;
         for (var attempt = 0; attempt < SlotCount; attempt++)
@@ -454,6 +554,7 @@ public static partial class DecodeCrashGuard
             *(ushort*)(at + 6) = (ushort)chars;
             at[4] = KindCode(kind);
             Volatile.Write(ref *(int*)at, suspect ? SlotBusySuspect : SlotBusy); // the path is complete before the slot counts
+            Volatile.Write(ref *(long*)(basePointer + HeaderLastActivityOffset), DateTime.UtcNow.Ticks);
             return slot;
         }
         return -1;
@@ -462,11 +563,38 @@ public static partial class DecodeCrashGuard
     private static unsafe void ReleaseSlot(int slot)
     {
         if (slot < 0) return;
-        var basePointer = _base;
-        if (basePointer is not null) Volatile.Write(ref *(int*)(basePointer + HeaderBytes + slot * SlotBytes), SlotFree);
+        Interlocked.Increment(ref _journalWriters);
+        try
+        {
+            var basePointer = _base;
+            if (basePointer is not null)
+            {
+                var at = basePointer + HeaderBytes + slot * SlotBytes;
+                RecordRecent(basePointer, at);
+                Volatile.Write(ref *(int*)at, SlotFree);
+            }
+        }
+        finally { Interlocked.Decrement(ref _journalWriters); }
         long mask;
         do mask = Volatile.Read(ref _slotMask);
         while (Interlocked.CompareExchange(ref _slotMask, mask & ~(1L << slot), mask) != mask);
+    }
+
+    /// <summary>5.2.5: copies a finishing decode's slot (kind and path) into the next entry of the recent ring, with the time it ended.</summary>
+    private static unsafe void RecordRecent(byte* basePointer, byte* slot)
+    {
+        int chars = *(ushort*)(slot + 6);
+        if (chars == 0 || chars > MaxPathChars) return;
+        chars = Math.Min(chars, MaxRecentPathChars);
+        var index = (int)((uint)Interlocked.Increment(ref _recentNext) % RecentCount);
+        var entry = basePointer + HeaderBytes + SlotCount * SlotBytes + index * RecentBytes;
+        var now = DateTime.UtcNow.Ticks;
+        Volatile.Write(ref *(long*)entry, 0L); // not valid while it is rewritten
+        Buffer.MemoryCopy(slot + 8, entry + 12, MaxRecentPathChars * 2, chars * 2);
+        entry[8] = slot[4];
+        *(ushort*)(entry + 10) = (ushort)chars;
+        Volatile.Write(ref *(long*)entry, now);
+        Volatile.Write(ref *(long*)(basePointer + HeaderLastActivityOffset), now);
     }
 
     // The caller's kind, one byte per slot.

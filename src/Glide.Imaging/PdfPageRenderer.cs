@@ -63,12 +63,25 @@ public static partial class PdfPageRenderer
     /// </summary>
     internal const long RenderBudgetBytes = 256L * 1024 * 1024;
 
-    /// <summary>How long a render waits for room in the budget before it gives up (no picture this time).</summary>
+    /// <summary>
+    /// 5.2.5 (issue #7): native PDF renders at once, whoever asks (Explorer tiles, page-size probes, the viewer, prefetch): 2, or 3 on a
+    /// PC with 12 or more logical processors. Each render runs the Windows PDF engine and a software (WARP) Direct3D device, whose
+    /// rasteriser starts threads of its own; a folder of 100 PDFs used to run one render per thumbnail lane (up to 12) plus every
+    /// render that had timed out and was still running.
+    /// </summary>
+    public static int MaxConcurrentRenders { get; } = Environment.ProcessorCount >= 12 ? 3 : 2;
+
+    /// <summary>How long a render waits for a slot before it gives up (no picture this time).</summary>
     internal static TimeSpan SlotWait { get; set; } = TimeSpan.FromSeconds(30);
 
-    private static readonly object BudgetGate = new();
-    private static long _bytesInFlight;
-    private static int _rendersInFlight;
+    /// <summary>
+    /// 5.2.5: the hard limit on native PDF work (<see cref="MaxConcurrentRenders"/> calls and <see cref="RenderBudgetBytes"/> of
+    /// documents). The worker thread holds its slot until the engine returns, also when the caller gave up on it (time limit,
+    /// cancellation), so renders that were given up on still count. Replaced by <see cref="ResetForTests"/>.
+    /// </summary>
+    internal static NativeWorkGate Gate { get; private set; } = NewGate();
+
+    private static NativeWorkGate NewGate() => new("pdf", MaxConcurrentRenders, RenderBudgetBytes);
 
     private static readonly ConcurrentDictionary<string, DocumentFacts> Documents = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, int> SelectedPages = new(StringComparer.OrdinalIgnoreCase);
@@ -99,6 +112,7 @@ public static partial class PdfPageRenderer
         Timeout = DefaultTimeout;
         CallOverrideForTests = null;
         SlotWait = TimeSpan.FromSeconds(30);
+        Gate = NewGate(); // workers of an earlier test release into the old gate
     }
 
     public static bool IsPdfPath(string? path) =>
@@ -242,21 +256,21 @@ public static partial class PdfPageRenderer
         };
     }
 
-    /// <summary>One worker call under the time limit; null when the file is known to hang, the worker hung, threw or there is none to spare.</summary>
+    /// <summary>
+    /// One worker call under the time limit; null when the file is known to hang, the worker hung, threw, there is none to spare, or
+    /// no render slot came free in time (<see cref="Gate"/>: busy, no picture this time, nothing remembered).
+    /// </summary>
     private static NativeOutcome? Run(string path, int page, int destWidth, int destHeight, bool fit = false)
     {
+        if (CallOverrideForTests is null && !EngineUsable()) return null;
         var bytes = DocumentLength(path);
-        if (!EnterBudget(bytes, ShellPreviewGuard.AmbientToken)) return null; // busy: no picture this time, nothing remembered
-        try
-        {
-            if (!ShellPreviewGuard.TryRun<NativeOutcome>(path,
-                    () => CallOverrideForTests is { } fake ? fake(path, page, destWidth, destHeight) : NativeCall(path, page, destWidth, destHeight, fit),
-                    out var outcome, ApartmentState.MTA, "Glide PDF page", Timeout))
-                return null;
-            Remember(path, page, outcome);
-            return outcome;
-        }
-        finally { LeaveBudget(bytes); }
+        // 5.2.5: the slot is taken here and handed to the worker, which keeps it until the engine returns (ShellPreviewGuard.TryRun).
+        if (!ShellPreviewGuard.TryRun<NativeOutcome>(path,
+                () => CallOverrideForTests is { } fake ? fake(path, page, destWidth, destHeight) : NativeCall(path, page, destWidth, destHeight, fit),
+                out var outcome, ApartmentState.MTA, "Glide PDF page", Timeout, Gate, bytes, SlotWait))
+            return null;
+        Remember(path, page, outcome);
+        return outcome;
     }
 
     private static long DocumentLength(string path)
@@ -265,32 +279,25 @@ public static partial class PdfPageRenderer
         catch { return 0; }
     }
 
-    private static bool EnterBudget(long bytes, CancellationToken token)
-    {
-        var deadline = Environment.TickCount64 + (long)SlotWait.TotalMilliseconds;
-        lock (BudgetGate)
-        {
-            while (_rendersInFlight > 0 && _bytesInFlight + bytes > RenderBudgetBytes)
-            {
-                token.ThrowIfCancellationRequested();
-                var left = deadline - Environment.TickCount64;
-                if (left <= 0) return false;
-                Monitor.Wait(BudgetGate, (int)Math.Min(left, 100)); // short waits so a cancelled decode stops waiting
-            }
-            _bytesInFlight += bytes;
-            _rendersInFlight++;
-            return true;
-        }
-    }
+    private static int _engineAvailable = 1; // 0 once the engine faulted (native GlidePdfEngineUsable) or the export is missing
 
-    private static void LeaveBudget(long bytes)
+    /// <summary>
+    /// 5.2.5: false once the native side switched the Windows PDF engine off for this session (a fault inside it was caught: its shared
+    /// state may be damaged, so it is not used again; the viewer falls back to the Shell preview, a tile keeps its glyph).
+    /// </summary>
+    public static bool EngineUsable()
     {
-        lock (BudgetGate)
+        if (Volatile.Read(ref _engineAvailable) == 0) return false;
+        try
         {
-            _bytesInFlight -= bytes;
-            _rendersInFlight--;
-            Monitor.PulseAll(BudgetGate);
+            if (GlidePdfEngineUsable(out _) != 0) return true;
         }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        {
+            return true; // an older bridge without the export: the render call itself reports a missing engine
+        }
+        Volatile.Write(ref _engineAvailable, 0);
+        return false;
     }
 
     private static void Remember(string path, int page, NativeOutcome outcome)
@@ -372,6 +379,9 @@ public static partial class PdfPageRenderer
     [LibraryImport("Glide.Native", EntryPoint = "GlidePdfRenderPageFit")]
     private static unsafe partial int GlidePdfRenderPageFit(byte* data, uint size, uint pageIndex, uint boxWidth, uint boxHeight, float fitScale,
         uint fitMaxSide, out NativeImageDecoder.NativeDecodedImage image, out NativePageInfo info);
+
+    [LibraryImport("Glide.Native", EntryPoint = "GlidePdfEngineUsable")]
+    private static partial int GlidePdfEngineUsable(out int stuckLoads);
 
     [LibraryImport("Glide.Native", EntryPoint = "GlidePdfRenderPage")]
     private static unsafe partial int GlidePdfRenderPage(byte* data, uint size, uint pageIndex, uint destWidth, uint destHeight,

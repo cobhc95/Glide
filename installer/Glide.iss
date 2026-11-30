@@ -33,7 +33,15 @@ LZMANumFastBytes=273
 LZMADictionarySize=65536
 WizardStyle=modern
 UsePreviousAppDir=yes
-CloseApplications=yes
+; 5.2.5 (GitHub issue #7): Explorer loads Glide's thumbnail provider (Glide.ShellThumbnail.dll, and through it
+; codecs\glidecodecs.dll and codecs\glidemanaged.dll) into its thumbnail-cache "COM Surrogate" (dllhost.exe), which keeps
+; those files open. With "yes" Restart Manager can only ask applications with a window to close, so that windowless
+; process was never closed and Setup stopped on "file in use" (the reporter had to end the COM Surrogate by hand).
+; "force" lets Restart Manager close it: Restart Manager lists only the processes that have Setup's own files open (never
+; an unrelated one), the user still sees the list and chooses on the "Preparing to Install" page, and Explorer simply starts
+; a new COM Surrogate the next time it needs a thumbnail. /NOFORCECLOSEAPPLICATIONS turns the forcing off. If a file is
+; still in use after that, the [Files] entries below replace it at the next restart instead of failing.
+CloseApplications=force
 RestartApplications=no
 UninstallDisplayIcon={app}\{#MyAppExeName}
 VersionInfoVersion={#MyAppVersion}.0
@@ -50,7 +58,13 @@ Name: "integrate"; Description: "Integrate with Windows for all supported image 
 Name: "thumbnails"; Description: "Use Glide's thumbnails in File Explorer (recommended)"; GroupDescription: "Windows integration:"
 
 [Files]
-Source: "..\.artifacts\stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\.artifacts\stage\*"; DestDir: "{app}"; Excludes: "\Glide.ShellThumbnail.dll,\codecs\glidecodecs.dll,\codecs\glidemanaged.dll"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 5.2.5: the files Explorer's thumbnail process may have loaded (see CloseApplications above). Normally Restart Manager has
+; closed that process and they are replaced at once; if one is still in use, it is replaced when Windows restarts (Setup then
+; asks for a restart) instead of stopping the install. Uninstall removes a locked copy at the next restart.
+Source: "..\.artifacts\stage\Glide.ShellThumbnail.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete skipifsourcedoesntexist
+Source: "..\.artifacts\stage\codecs\glidecodecs.dll"; DestDir: "{app}\codecs"; Flags: ignoreversion restartreplace uninsrestartdelete skipifsourcedoesntexist
+Source: "..\.artifacts\stage\codecs\glidemanaged.dll"; DestDir: "{app}\codecs"; Flags: ignoreversion restartreplace uninsrestartdelete skipifsourcedoesntexist
 Source: "installed.flag"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

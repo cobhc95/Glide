@@ -26,6 +26,7 @@
 #include <windows.data.pdf.h>
 #include <windows.data.pdf.interop.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -98,47 +99,116 @@ const Api& GetApi()
     return api;
 }
 
+// 5.2.5 (GitHub issue #7): how long a load that was cancelled at the time limit may take to reach a terminal state.
+constexpr DWORD kCancelGraceMs = 20000;
+
+// 5.2.5: a fault inside the engine (or the WARP rasteriser under it) that the guard caught leaves their shared state (locks, worker
+// threads, JIT-compiled rasteriser code) in an unknown state; using them again could fault on a thread Glide does not own, where
+// nothing catches it. After one such fault the engine is not used again this session (the caller falls back to the Shell preview).
+std::atomic<bool> g_engineFaulted{ false };
+std::atomic<int> g_stuckLoads{ 0 };
+
+enum class LoadWait
+{
+    Completed, // GetResults may be called
+    Ended,     // cancelled or failed: `result` says why, and nothing still uses what the load was given
+    Stuck,     // still running after Cancel() and the grace period: nothing it uses may be released
+};
+
 // Waits for a Windows Runtime async operation by polling its status (no message pump, no continuation on this thread).
-HRESULT WaitForOperation(IUnknown* operation, DWORD timeoutMs)
+// 5.2.5: before, a load that outlived the limit was cancelled and everything it used (the operation, the stream over the document,
+// the activation factory) was released at once and the apartment left, although the load runs on a Windows Runtime pool thread and
+// Cancel() only asks it to stop: it could still be reading the stream or calling into freed objects. Now the wait goes on after
+// Cancel() until the operation is Completed, Canceled or Error; one that never gets there is deliberately leaked (Stuck), together
+// with everything it may touch, and its thread never leaves the apartment.
+LoadWait WaitForOperation(IUnknown* operation, DWORD timeoutMs, HRESULT& result)
 {
     ABI::Windows::Foundation::IAsyncInfo* info = nullptr;
-    HRESULT result = operation->QueryInterface(IID_PPV_ARGS(&info));
-    if (FAILED(result) || !info) return FAILED(result) ? result : E_NOINTERFACE;
-    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    result = operation->QueryInterface(IID_PPV_ARGS(&info));
+    if (FAILED(result) || !info)
+    {
+        if (SUCCEEDED(result)) result = E_NOINTERFACE;
+        return LoadWait::Stuck; // its state cannot be read: assume it still runs
+    }
+    const ULONGLONG started = GetTickCount64();
+    ULONGLONG cancelledAt = 0;
     for (int spin = 0;; ++spin)
     {
         ABI::Windows::Foundation::AsyncStatus status{};
-        result = info->get_Status(&status);
-        if (FAILED(result)) break;
-        if (status == ABI::Windows::Foundation::AsyncStatus::Completed) { result = S_OK; break; }
-        if (status == ABI::Windows::Foundation::AsyncStatus::Canceled) { result = E_ABORT; break; }
+        const HRESULT read = info->get_Status(&status);
+        if (FAILED(read))
+        {
+            result = read;
+            return LoadWait::Stuck; // `info` is not released either
+        }
+        if (status == ABI::Windows::Foundation::AsyncStatus::Completed)
+        {
+            info->Release();
+            // Finished after the limit: the caller already gave up; the document the operation holds is released with it.
+            if (cancelledAt != 0) { result = HRESULT_FROM_WIN32(ERROR_TIMEOUT); return LoadWait::Ended; }
+            result = S_OK;
+            return LoadWait::Completed;
+        }
+        if (status == ABI::Windows::Foundation::AsyncStatus::Canceled)
+        {
+            info->Release();
+            result = cancelledAt != 0 ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : E_ABORT;
+            return LoadWait::Ended;
+        }
         if (status == ABI::Windows::Foundation::AsyncStatus::Error)
         {
             HRESULT error = E_FAIL;
             info->get_ErrorCode(&error);
+            info->Release();
             result = FAILED(error) ? error : E_FAIL;
-            break;
+            return LoadWait::Ended;
         }
-        if (GetTickCount64() > deadline)
+        const ULONGLONG now = GetTickCount64();
+        if (cancelledAt == 0 && now - started > timeoutMs)
         {
-            info->Cancel();
-            result = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-            break;
+            info->Cancel(); // a request: the load stops at its next check, and only then may its inputs go
+            cancelledAt = now;
         }
-        if (spin > 8) Sleep(1); // loading from memory takes a few milliseconds: spin briefly, then sleep
-        else SwitchToThread();
+        else if (cancelledAt != 0 && now - cancelledAt > kCancelGraceMs)
+        {
+            g_stuckLoads.fetch_add(1);
+            result = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            return LoadWait::Stuck; // `info` is not released either
+        }
+        // Loading from memory takes a few milliseconds: spin briefly, then sleep, then sleep longer once it was cancelled.
+        if (spin < 8) SwitchToThread();
+        else if (spin < 200) Sleep(1);
+        else Sleep(cancelledAt != 0 ? 20 : 4);
     }
-    info->Release();
-    return result;
 }
 } // namespace
 
 static int GlidePdfRenderPageUnguarded(const std::uint8_t* data, std::uint32_t size, std::uint32_t pageIndex, std::uint32_t destWidth, std::uint32_t destHeight, float fitScale, std::uint32_t fitMaxSide, PdfDecodedImage* image, PdfPageInfo* info);
 
+// A fault the guard caught switches the engine off for the session (see g_engineFaulted).
+static int GlidePdfGuardedRender(const std::uint8_t* data, std::uint32_t size, std::uint32_t pageIndex, std::uint32_t destWidth, std::uint32_t destHeight,
+                                 float fitScale, std::uint32_t fitMaxSide, PdfDecodedImage* image, PdfPageInfo* info)
+{
+    constexpr int kFaulted = -1;
+    const int status = GLIDE_GUARDED(kFaulted, GlidePdfRenderPageUnguarded(data, size, pageIndex, destWidth, destHeight, fitScale, fitMaxSide, image, info));
+    if (status != kFaulted) return status;
+    g_engineFaulted.store(true);
+    if (image) *image = {}; // the pixels of a call that faulted are leaked, never handed out
+    return kStatusFailed;
+}
+
 // 5.2.4: runs under the fault guard (GlideGuard.h).
 extern "C" __declspec(dllexport) int __cdecl GlidePdfRenderPage(const std::uint8_t* data, std::uint32_t size, std::uint32_t pageIndex, std::uint32_t destWidth, std::uint32_t destHeight, PdfDecodedImage* image, PdfPageInfo* info)
 {
-    return GLIDE_GUARDED(0, GlidePdfRenderPageUnguarded(data, size, pageIndex, destWidth, destHeight, 0.0f, 0, image, info));
+    return GlidePdfGuardedRender(data, size, pageIndex, destWidth, destHeight, 0.0f, 0, image, info);
+}
+
+// 5.2.5: 1 while the engine may be used (it never faulted this session). `stuckLoads` = loads that never ended after Cancel() and
+// were leaked on purpose (diagnostics).
+extern "C" __declspec(dllexport) int __cdecl GlidePdfEngineUsable(int* stuckLoads)
+{
+    if (stuckLoads) *stuckLoads = g_stuckLoads.load();
+    return g_engineFaulted.load() ? 0 : 1;
 }
 
 // 5.2.4: one call instead of two for a page whose size the caller does not know yet (an Explorer tile): destWidth x destHeight is
@@ -149,7 +219,7 @@ extern "C" __declspec(dllexport) int __cdecl GlidePdfRenderPageFit(const std::ui
                                                                    std::uint32_t fitMaxSide, PdfDecodedImage* image, PdfPageInfo* info)
 {
     if (!(fitScale > 0.0f) || fitMaxSide == 0 || boxWidth == 0 || boxHeight == 0) return kStatusFailed;
-    return GLIDE_GUARDED(0, GlidePdfRenderPageUnguarded(data, size, pageIndex, boxWidth, boxHeight, fitScale, fitMaxSide, image, info));
+    return GlidePdfGuardedRender(data, size, pageIndex, boxWidth, boxHeight, fitScale, fitMaxSide, image, info);
 }
 
 static int GlidePdfRenderPageUnguarded(const std::uint8_t* data, std::uint32_t size, std::uint32_t pageIndex, std::uint32_t destWidth, std::uint32_t destHeight, float fitScale, std::uint32_t fitMaxSide, PdfDecodedImage* image, PdfPageInfo* info)
@@ -157,15 +227,19 @@ static int GlidePdfRenderPageUnguarded(const std::uint8_t* data, std::uint32_t s
     if (image) *image = {};
     if (info) *info = {};
     if (!image || !info || !data || size < 8) return kStatusFailed;
+    if (g_engineFaulted.load()) return kStatusFailed;
     // 5.2.4 (issue #7): a PDF that recurses without end (a tiling pattern painted with itself) overflows the stack inside the
     // engine. Exception handling then needs stack of its own; without a guaranteed reserve the second overflow ends the process.
+    // 5.2.5: the guarantee stays with the thread for its life. It is only ever set here, and this export is only called on the
+    // dedicated worker thread PdfPageRenderer starts for each render (ShellPreviewGuard), which ends with the call: never on a
+    // pool thread or a thread of the caller's.
     ULONG guarantee = 256 * 1024;
     SetThreadStackGuarantee(&guarantee);
     if (destWidth > kMaxSide || destHeight > kMaxSide) return kStatusFailed;
     const Api& api = GetApi();
     if (!api.ok) return kStatusFailed;
 
-    const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT comResult = GlideCoInitializeMta();
     const bool uninitialize = SUCCEEDED(comResult); // RPC_E_CHANGED_MODE: the thread already has an apartment, use it as it is
 
     IStream* memory = nullptr;
@@ -186,6 +260,7 @@ static int GlidePdfRenderPageUnguarded(const std::uint8_t* data, std::uint32_t s
     ID2D1Bitmap1* targetBitmap = nullptr;
     std::uint8_t* pixels = nullptr;
     int status = kStatusFailed;
+    bool leak = false; // 5.2.5: a load that never ended keeps everything it may still use (see WaitForOperation)
 
     try
     {
@@ -203,8 +278,15 @@ static int GlidePdfRenderPageUnguarded(const std::uint8_t* data, std::uint32_t s
 
         {
             HRESULT loaded = statics->LoadFromStreamAsync(randomAccess, &loading);
-            if (SUCCEEDED(loaded) && loading) loaded = WaitForOperation(loading, kLoadTimeoutMs);
-            if (SUCCEEDED(loaded)) loaded = loading->GetResults(&document);
+            if (SUCCEEDED(loaded) && !loading) loaded = E_POINTER;
+            if (SUCCEEDED(loaded))
+            {
+                HRESULT waited = S_OK;
+                const LoadWait wait = WaitForOperation(loading, kLoadTimeoutMs, waited);
+                if (wait == LoadWait::Stuck) { leak = true; goto cleanup; }
+                // Only a completed load has results; a cancelled or failed one says why in `waited`.
+                loaded = wait == LoadWait::Completed ? loading->GetResults(&document) : waited;
+            }
             if (FAILED(loaded) || !document)
             {
                 // A document that asks for a password is not damaged: say so, so the caller shows the right message.
@@ -341,11 +423,22 @@ cleanup:
     SafeRelease(device);
     SafeRelease(page);
     SafeRelease(document);
+    if (leak)
+    {
+        // The load is still running on a Windows Runtime thread: the operation, the factory and both streams over the document (the
+        // engine's own copy of it) stay alive for the process, and this thread does not leave the apartment. A few hundred KB to a
+        // few MB per stuck document, against a fault in freed memory on a thread nobody can guard. (The caller's copy of the document
+        // is not used: SHCreateMemStream copied it.)
+        loading = nullptr;
+        statics = nullptr;
+        randomAccess = nullptr;
+        memory = nullptr;
+    }
     SafeRelease(loading);
     SafeRelease(statics);
     SafeRelease(randomAccess);
     SafeRelease(memory);
-    if (uninitialize) CoUninitialize();
+    if (uninitialize && !leak) CoUninitialize();
     if (status != kStatusOk) *image = {};
     return status;
 }

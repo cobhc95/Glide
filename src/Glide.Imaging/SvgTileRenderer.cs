@@ -26,6 +26,19 @@ public static partial class SvgTileRenderer
     /// <summary>Switch for tests and diagnostics (environment <c>GLIDE_SVG_D2D=0</c> turns the Direct2D route off for the process).</summary>
     public static bool Direct2DEnabled { get; set; } = !string.Equals(Environment.GetEnvironmentVariable("GLIDE_SVG_D2D"), "0", StringComparison.Ordinal);
 
+    /// <summary>
+    /// 5.2.5 (GitHub issue #7): Direct2D renders at once. Each one creates a software (WARP) Direct3D device, whose rasteriser runs
+    /// threads and compiled code of its own; with the PDF renders (<see cref="PdfPageRenderer.MaxConcurrentRenders"/>, also WARP) at
+    /// most 5 WARP devices exist at a time. A tile that finds every slot taken for <see cref="Direct2DWait"/> is drawn by Svg.Skia.
+    /// </summary>
+    public const int MaxConcurrentDirect2D = 2;
+
+    /// <summary>How long an SVG waits for a Direct2D slot before Svg.Skia draws it instead.</summary>
+    internal static TimeSpan Direct2DWait { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>The Direct2D gate (synchronous: the native call runs on the caller's thread, which cannot outlive it).</summary>
+    internal static NativeWorkGate Direct2DGate { get; } = new("svg-direct2d", MaxConcurrentDirect2D);
+
     /// <summary>Which route produced the last bitmap on this thread ("direct2d", "svg-skia", or "" when none); for tests and the bench.</summary>
     [ThreadStatic] private static string? s_lastRoute;
     public static string LastRoute => s_lastRoute ?? "";
@@ -46,6 +59,8 @@ public static partial class SvgTileRenderer
             SvgDecoder.WarmUpParser(tiny);
             if (Direct2DEnabled && OperatingSystem.IsWindows())
             {
+                using var slot = Direct2DGate.TryEnter(0, TimeSpan.Zero);
+                if (slot is null) return; // tiles are drawing already: nothing to warm
                 unsafe
                 {
                     fixed (byte* data = tiny)
@@ -107,6 +122,8 @@ public static partial class SvgTileRenderer
             }
             if (!SvgSafety.Check(document, out _)) return false; // 5.2.4: Direct2D's parser recurses too
             if (!TryGetDirect2DSize(document, out var width, out var height)) return false;
+            using var slot = Direct2DGate.TryEnter(0, Direct2DWait);
+            if (slot is null) return false; // every Direct2D slot is busy: Svg.Skia draws this one
             fixed (byte* data = document)
             {
                 var status = GlideRenderSvgBuffer(data, (uint)document.Length, width, height, (uint)Math.Min(maxLongestSide, 4096), out var decoded);

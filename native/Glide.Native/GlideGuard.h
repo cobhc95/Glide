@@ -20,19 +20,51 @@
 int GlideGuardFilter(unsigned long code, EXCEPTION_POINTERS* pointers);
 void GlideGuardRecovered(unsigned long code);
 
+// 5.2.5: how many guarded calls this thread is inside (the crash capture, GlideCrashCapture.cpp, reports it: a fatal fault on a
+// thread that is inside a Glide export happened in a decode Glide asked for).
+extern thread_local int g_glideGuardDepth;
+
 template <typename Body>
 int GlideGuarded(Body& body, int failure)
 {
+    ++g_glideGuardDepth;
+    int result;
     __try
     {
-        return body();
+        result = body();
     }
     __except (GlideGuardFilter(GetExceptionCode(), GetExceptionInformation()))
     {
         GlideGuardRecovered(GetExceptionCode());
-        return failure;
+        result = failure;
     }
+    --g_glideGuardDepth;
+    return result;
 }
+
+// 5.2.5 (GitHub issue #7): the process's multithreaded apartment is kept alive for the whole process (CoIncrementMTAUsage, once,
+// never decremented). Without it the MTA is torn down whenever the last thread in it calls CoUninitialize, while work the Windows
+// Runtime, WIC or the Shell started on their own threads (a PDF load that was cancelled, a thumbnail-cache lookup) may still run,
+// and the DLLs or objects that work uses can be unloaded or freed under it: a fault on a thread Glide does not own, in no module.
+// Every native entry point that initialises COM goes through GlideCoInitializeMta. combase is resolved at run time (no new import).
+void GlideKeepMtaAlive();
+HRESULT GlideCoInitializeMta();
+
+// 5.2.5: helper threads the native decoders start for one call (band, tile and row workers) come from one process-wide budget
+// (twice the logical processors, 8..64). With many thumbnail lanes each decoding a large TIFF / JPEG / BMP at once, every call
+// used to start up to 8 threads of its own: hundreds of threads, each with its stack. A call that gets fewer helpers than it asked
+// for does the rest on its own thread, so the result is the same.
+unsigned GlideAcquireHelperThreads(unsigned wanted);
+void GlideReleaseHelperThreads(unsigned granted);
+
+struct GlideHelperThreads
+{
+    unsigned granted;
+    explicit GlideHelperThreads(unsigned wanted) : granted(GlideAcquireHelperThreads(wanted)) {}
+    ~GlideHelperThreads() { GlideReleaseHelperThreads(granted); }
+    GlideHelperThreads(const GlideHelperThreads&) = delete;
+    GlideHelperThreads& operator=(const GlideHelperThreads&) = delete;
+};
 
 // Runs the expression under the guard and returns its int result, or `failure` after a fault.
 #define GLIDE_GUARDED(failure, ...) \

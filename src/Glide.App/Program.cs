@@ -194,8 +194,14 @@ internal static partial class Program
             };
             // 5.2.4 (GitHub issue #7): files that ended an earlier session are isolated, then skipped; this session's decodes are
             // journaled. Off the startup path: it finishes long before Avalonia has a window.
-            _ = Task.Run(() => Glide.Imaging.DecodeCrashGuard.Initialize(
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Glide"), AppVersion.DiagnosticTag));
+            // 5.2.5: first the process-wide native set-up: the COM multithreaded apartment is kept alive for the whole process, and a
+            // fatal fault on any thread (also one Glide does not own) leaves a line in crash.log and a small minidump.
+            _ = Task.Run(() =>
+            {
+                var glideData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Glide");
+                Glide.Imaging.NativeProcessSupport.Start(glideData, AppVersion.DiagnosticTag);
+                Glide.Imaging.DecodeCrashGuard.Initialize(glideData, AppVersion.DiagnosticTag);
+            });
 
             // Do not start storage warm-up before Avalonia. The real Glide shell now owns perceived
             // startup latency; file speculation begins only after that shell has had a chance to paint.

@@ -236,11 +236,16 @@ bool DecodeCmyk(tjhandle h, const Input& in, std::uint8_t* dst, int pitch, int o
     };
     // The lattice conversion costs about as much as the decode; a large single-thread frame (scaled first view, thumbnail, one band of
     // the banded decode never reaches this size) spreads it over the cores.
-    const unsigned parts = !g_inBand && static_cast<std::uint64_t>(outW) * outH >= 1'000'000ull ? std::min<unsigned>(8u, std::max<unsigned>(1u, std::thread::hardware_concurrency())) : 1u;
+    const unsigned wanted = !g_inBand && static_cast<std::uint64_t>(outW) * outH >= 1'000'000ull ? std::min<unsigned>(8u, std::max<unsigned>(1u, std::thread::hardware_concurrency())) : 1u;
+    GlideHelperThreads helpers(wanted - 1); // 5.2.5: process-wide budget (GlideGuard.h)
+    const unsigned parts = 1 + helpers.granted;
     if (parts < 2) { convert(0, outH); return true; }
     std::vector<std::thread> workers;
     const int chunk = (outH + static_cast<int>(parts) - 1) / static_cast<int>(parts);
-    try { for (unsigned p = 1; p < parts && static_cast<int>(p) * chunk < outH; ++p) workers.emplace_back(convert, static_cast<int>(p) * chunk, std::min(outH, static_cast<int>(p + 1) * chunk)); }
+    // 5.2.5: the workers run under the fault guard like every other decoder thread (a fault there ended the process). The rows of a
+    // worker that faulted stay unconverted (the picture is wrong, the process alive), as for any other band that fails.
+    auto guardedConvert = [&convert](int yBegin, int yEnd) { GlideGuardedCall(convert, yBegin, yEnd); };
+    try { for (unsigned p = 1; p < parts && static_cast<int>(p) * chunk < outH; ++p) workers.emplace_back(guardedConvert, static_cast<int>(p) * chunk, std::min(outH, static_cast<int>(p + 1) * chunk)); }
     catch (...) { for (unsigned p = static_cast<unsigned>(workers.size()) + 1; p < parts && static_cast<int>(p) * chunk < outH; ++p) convert(static_cast<int>(p) * chunk, std::min(outH, static_cast<int>(p + 1) * chunk)); }
     convert(0, std::min(outH, chunk));
     for (auto& w : workers) w.join();
@@ -468,6 +473,8 @@ bool DecodeFrame(tjhandle handle, const Input& in, const Header& hdr, std::uint8
     unsigned bands = 1;
     if (!hdr.progressive && static_cast<std::uint64_t>(hdr.width) * hdr.height >= 4'000'000ull)
         bands = std::max(1u, std::min<unsigned>(cap, hdr.height / 256u));
+    GlideHelperThreads helpers(bands - 1); // 5.2.5: one band per helper the process-wide budget grants (GlideGuard.h)
+    bands = 1 + helpers.granted;
     if (bands < 2) return Decode(handle, in, target, pitch, hdr.width, hdr.height, cfg.direct, hdr.cmyk);
     int bandRows = (hdr.height + static_cast<int>(bands) - 1) / static_cast<int>(bands);
     bandRows = (bandRows + mcuH - 1) / mcuH * mcuH;

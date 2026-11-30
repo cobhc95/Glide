@@ -4,6 +4,22 @@ All notable changes to Glide Image Viewer are documented here. The format is bas
 [Keep a Changelog](https://keepachangelog.com/), and the project uses dotted feature releases with
 hyphenated follow-up corrections (for example `4.2.0-1`).
 
+## [5.2.5] - 2026-11-30
+
+### Fixed
+- Explorer tab: Glide could close without a word while it made thumbnails for a folder with many PDFs, for example when a large batch of PDFs was moved into the folder, also while Glide was in the background (GitHub issue #7, follow-up to the 5.2.4 attempt). The crash still cannot be reproduced here, so every way this work could end Glide was closed (`docs/audits/crash-issue-7.md`):
+  - A PDF that Windows' PDF engine took too long to open was dropped while the engine was still reading it, and the engine could then use memory that had already been freed. Glide now waits until the engine has really stopped, and if it never stops, Glide leaves that document alone instead of freeing it under the engine.
+  - Glide now keeps the Windows component it shares with the PDF engine, the thumbnail cache and the picture decoders (COM) running for as long as Glide runs, instead of letting it shut down between two pictures while Windows was still finishing work for them.
+  - At most 2 PDFs are drawn at the same time (3 on PCs with 12 or more processor threads), counting the ones Glide stopped waiting for. Before, a folder of 100 PDFs could have a dozen or more drawn at once, each with its own software graphics device.
+  - Thumbnails of a folder full of PDFs no longer tie up every thumbnail slot: while the PDF engine is busy, Glide makes the thumbnails of the other files, and a PDF that waits for its turn is no longer given up as "too slow". Every tile still gets its thumbnail.
+  - Glide no longer asks Windows' own thumbnail cache about PDFs (Glide draws them itself and keeps them in its own thumbnail cache), asks it about at most 4 files at a time, and stops asking about a file whose lookup hung.
+  - The same limits now apply to the other engines: SVG drawing (at most 2 at a time on the graphics engine shared with PDFs, the rest with Glide's own SVG renderer), HEIC / AVIF / JPEG XL / JPEG 2000 (at most 2 to 4 at a time, each of which starts many threads of its own), Windows Shell previews (at most 4 at a time, including ones that hang), and the threads Glide's own TIFF, JPEG and BMP decoders start (one shared budget instead of up to 8 per picture).
+  - When the folder refreshes while thumbnails are being made (files moved in or out), a file that is already being decoded is no longer decoded a second time.
+  - If the PDF engine or the SVG graphics engine ever fails inside, Glide stops using it for the rest of the session (PDFs fall back to Windows' preview, SVGs to Glide's own renderer) instead of using an engine that may be left in a broken state.
+  - Videos: Windows' video component is no longer shut down when the last video closes, which could race with work Windows was still finishing.
+- If Glide ever closes unexpectedly again, it now leaves evidence: a line in `%LOCALAPPDATA%\Glide\crash.log` saying what failed and where (also for a crash inside Windows components that Glide does not control), and a small crash dump in `%LOCALAPPDATA%\Glide\crash-dumps` (at most 3 are kept). At the next start, crash.log also notes that the previous session ended unexpectedly even when no picture was being decoded, and lists the files Glide finished decoding in its last 10 seconds (for reference only; they are not skipped).
+- Setup no longer stops with a "file in use" error when Windows' thumbnail process ("COM Surrogate") still has Glide's Explorer thumbnail provider loaded, when installing or updating (an older version's Setup still behaves as before). Setup now closes that process for you (it is listed on the "Preparing to Install" page and Windows restarts it on its own when it needs a thumbnail), and if a file is still in use it is replaced at the next restart instead of stopping the installation.
+
 ## [5.2.4] - 2026-11-29
 
 ### Added

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using Avalonia.Media.Imaging;
 using Glide.Core;
+using Glide.Imaging;
 
 namespace Glide.App.Services;
 
@@ -83,6 +84,14 @@ internal readonly record struct ThumbnailRequest(string Path, long SizeBytes, lo
 /// </list>
 /// A file that failed or timed out is remembered (by path, size and last-write time) and is not retried. Without a pipeline (a plain
 /// decode function) only the decode stage runs.
+/// <para>
+/// 5.2.5 (GitHub issue #7): engines with a hard limit (<see cref="ThumbnailEngine"/>: the Windows PDF engine, SVG, codec plug-ins)
+/// never get more decodes from the scheduler than their limit, counting decodes that timed out and still run; a lane takes another
+/// file instead of waiting for a busy engine, so 100 PDFs no longer hold every lane while two render and the rest time out. The time
+/// limit of a decode does not count time spent waiting for an engine slot (<see cref="NativeWaitClock"/>). The same file version and
+/// width asked for again while its decode runs (a folder refresh re-realising its tiles) waits for that decode and takes a copy of
+/// its picture instead of decoding the file a second time.
+/// </para>
 /// </summary>
 internal sealed class ThumbnailScheduler
 {
@@ -113,6 +122,12 @@ internal sealed class ThumbnailScheduler
     // first): they complete with a copy of its picture instead of reading and decoding the file a second time.
     private readonly Dictionary<string, Job> _prefetchByKey = new();
     private readonly long _maxBufferedBytes;
+    // 5.2.5: decodes of each engine whose work has not ended yet (a decode given up on keeps counting until it really ends).
+    private readonly int[] _engineBusy = new int[ThumbnailEngines.Count];
+    // 5.2.5: the decode running for each file version and width (until its work ends, also after a timeout), and the identical
+    // requests waiting for its picture.
+    private readonly Dictionary<string, Job> _decoding = new();
+    private readonly Dictionary<string, List<Job>> _decodeWaiters = new();
     private readonly bool[] _decodeLaneBusy;
     private readonly bool[] _ioLaneBusy;
     private int _running;
@@ -165,6 +180,22 @@ internal sealed class ThumbnailScheduler
     public TimeSpan Timeout { get; set; }
     public TimeSpan IoTimeout { get; set; }
 
+    /// <summary>
+    /// 5.2.5: the most time a decode may spend waiting for an engine slot on top of <see cref="Timeout"/> (the slot wait itself is not
+    /// counted against the decode; past this it times out all the same).
+    /// </summary>
+    public TimeSpan MaxEngineWait { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>5.2.5: decodes of one engine the scheduler runs at once (<see cref="ThumbnailEngines.DefaultLimit"/>; tests replace it).</summary>
+    public Func<ThumbnailEngine, int> EngineLimit { get; set; } = ThumbnailEngines.DefaultLimit;
+
+    /// <summary>Decodes of <paramref name="engine"/> whose work has not ended (running, or given up on but still running).</summary>
+    public int EngineBusy(ThumbnailEngine engine) { lock (_gate) return _engineBusy[(int)engine]; }
+
+    private int _peakEngine;
+    /// <summary>The most decodes of one limited engine that ran at once (tests, diagnostics).</summary>
+    public int PeakLimitedEngineBusy { get { lock (_gate) return _peakEngine; } }
+
     /// <summary>Decode lanes not currently held by decodes that were given up on (never below one).</summary>
     public int EffectiveLanes => Math.Max(1, Volatile.Read(ref _lanes) - Volatile.Read(ref _abandoned));
 
@@ -199,7 +230,7 @@ internal sealed class ThumbnailScheduler
     public int RememberedFailures => _failed.Count;
 
     /// <summary>Jobs waiting for an I/O lane or a decode lane.</summary>
-    public int PendingCount { get { lock (_gate) return _ioPending.Count + _decodePending.Count + WaiterCount(); } }
+    public int PendingCount { get { lock (_gate) return _ioPending.Count + _decodePending.Count + WaiterCount() + DecodeWaiterCount(); } }
     /// <summary>Jobs running on an I/O lane or a decode lane.</summary>
     public int RunningCount { get { lock (_gate) return _running + _ioRunning; } }
     public int IoRunningCount { get { lock (_gate) return _ioRunning; } }
@@ -239,6 +270,7 @@ internal sealed class ThumbnailScheduler
         }
         var cost = ThumbnailCostModel.Bucket(ThumbnailCostModel.EstimateMs(request.Path, request.SizeBytes));
         var job = new Job(request, priority, cost, Interlocked.Increment(ref _sequence), cancellationToken, timing);
+        try { job.Engine = _pipeline.EngineFor(request); } catch { job.Engine = ThumbnailEngine.Unlimited; }
         if (_ioStage)
         {
             job.Plan = _pipeline.PlanIo(request);
@@ -247,7 +279,7 @@ internal sealed class ThumbnailScheduler
         job.Registration = cancellationToken.Register(() => Cancel(job)); // before the job is visible to a lane
         lock (_gate)
         {
-            if (_burstTiles == 0 && _ioPending.Count + _decodePending.Count + _running + _ioRunning + WaiterCount() == 0) _burstStart = Stopwatch.GetTimestamp();
+            if (_burstTiles == 0 && _ioPending.Count + _decodePending.Count + _running + _ioRunning + WaiterCount() + DecodeWaiterCount() == 0) _burstStart = Stopwatch.GetTimestamp();
             if (_prefetchByKey.TryGetValue(job.DupKey, out var leader) && !leader.Token.IsCancellationRequested)
             {
                 // The look-ahead already has this file: raise it to this request's rank and take a copy of its picture.
@@ -276,7 +308,8 @@ internal sealed class ThumbnailScheduler
         bool removed;
         lock (_gate)
         {
-            removed = _ioPending.Remove(job) || _decodePending.Remove(job) || RemoveWaiter(job) || (job.Leader?.Followers.Remove(job) ?? false);
+            removed = _ioPending.Remove(job) || _decodePending.Remove(job) || RemoveWaiter(job) || RemoveDecodeWaiter(job) ||
+                      (job.Leader?.Followers.Remove(job) ?? false);
             if (removed) ReleaseReservation(job);
         }
         if (!removed) return;
@@ -302,30 +335,122 @@ internal sealed class ThumbnailScheduler
         return true;
     }
 
+    private int DecodeWaiterCount()
+    {
+        var count = 0;
+        foreach (var list in _decodeWaiters.Values) count += list.Count;
+        return count;
+    }
+
+    private bool RemoveDecodeWaiter(Job job)
+    {
+        if (!_decodeWaiters.TryGetValue(job.DupKey, out var list) || !list.Remove(job)) return false;
+        if (list.Count == 0) _decodeWaiters.Remove(job.DupKey);
+        return true;
+    }
+
     // ---- scheduling -------------------------------------------------------------------------------------------------------
 
     private void Pump()
     {
+        List<Job>? duplicatesOfGivenUp = null;
         while (true)
         {
             Job? next = null;
             var lane = -1;
             lock (_gate)
             {
+                // 5.2.5: a file whose decode is already running is not decoded again: the request waits for that decode's picture.
+                for (var i = _decodePending.Count - 1; i >= 0; i--)
+                {
+                    var pending = _decodePending[i];
+                    if (!_decoding.TryGetValue(pending.DupKey, out var running)) continue;
+                    _decodePending.RemoveAt(i);
+                    ReleaseReservation(pending);
+                    pending.Prepared?.Dispose();
+                    pending.Prepared = null;
+                    if (running.GivenUp)
+                    {
+                        // That decode already outlived the time limit: the same file would hold a second engine slot.
+                        (duplicatesOfGivenUp ??= new List<Job>()).Add(pending);
+                        continue;
+                    }
+                    if (!_decodeWaiters.TryGetValue(pending.DupKey, out var waiting)) _decodeWaiters[pending.DupKey] = waiting = new List<Job>();
+                    waiting.Add(pending);
+                }
                 if (_decodePending.Count == 0 || _running >= EffectiveLanes) break;
-                var best = 0;
-                for (var i = 1; i < _decodePending.Count; i++)
-                    if (CompareDecode(_decodePending[i], _decodePending[best]) < 0) best = i;
+                // The best waiting file whose engine has room (a busy engine never holds a lane: another file goes instead).
+                var best = -1;
+                for (var i = 0; i < _decodePending.Count; i++)
+                {
+                    if (!EngineHasRoom(_decodePending[i].Engine)) continue;
+                    if (best < 0 || CompareDecode(_decodePending[i], _decodePending[best]) < 0) best = i;
+                }
+                if (best < 0) break; // everything waiting needs a full engine: Pump runs again when one of its decodes ends
                 next = _decodePending[best];
                 _decodePending.RemoveAt(best);
                 _running++;
                 _peakDecode = Math.Max(_peakDecode, _running);
+                var busy = ++_engineBusy[(int)next.Engine];
+                if (next.Engine != ThumbnailEngine.Unlimited) _peakEngine = Math.Max(_peakEngine, busy);
+                _decoding[next.DupKey] = next;
                 lane = TakeLane(_decodeLaneBusy);
                 next.Timing.DecodeInFlight = _running;
             }
             _ = Execute(next, lane);
         }
+        if (duplicatesOfGivenUp is not null)
+            foreach (var duplicate in duplicatesOfGivenUp)
+            {
+                duplicate.Registration.Dispose();
+                if (duplicate.Token.IsCancellationRequested) Finish(duplicate, null, "cancelled", cancelledJob: true);
+                else { Remember(duplicate.Request.Key); Finish(duplicate, null, "timeout", timedOut: true); }
+            }
         if (_ioStage) SignalIo();
+    }
+
+    /// <summary>Under the gate: true when a decode of <paramref name="engine"/> may start now.</summary>
+    private bool EngineHasRoom(ThumbnailEngine engine)
+    {
+        if (engine == ThumbnailEngine.Unlimited) return true;
+        int limit;
+        try { limit = Math.Max(1, EngineLimit(engine)); } catch { limit = 1; }
+        return _engineBusy[(int)engine] < limit;
+    }
+
+    /// <summary>
+    /// 5.2.5: the decode of <paramref name="job"/> really ended (in time, or late after a timeout): its engine slot and its file are
+    /// free again, and the identical requests that waited for it get a copy of <paramref name="picture"/> (null: the file gave no
+    /// picture). When the decode never ran (<paramref name="ran"/> false: its request was cancelled first, or the lane failed), the live
+    /// waiting requests are queued to decode the file themselves.
+    /// </summary>
+    private void EndDecodeWork(Job job, Bitmap? picture, bool ran = true)
+    {
+        List<Job>? waiters;
+        lock (_gate)
+        {
+            if (_engineBusy[(int)job.Engine] > 0) _engineBusy[(int)job.Engine]--;
+            if (_decoding.TryGetValue(job.DupKey, out var running) && ReferenceEquals(running, job)) _decoding.Remove(job.DupKey);
+            waiters = _decodeWaiters.Remove(job.DupKey, out var waiting) ? waiting : null;
+            if (waiters is not null && !ran)
+            {
+                foreach (var waiter in waiters)
+                    if (!waiter.Token.IsCancellationRequested) { waiter.Timing.DecodeQueuedAt = Stopwatch.GetTimestamp(); _decodePending.Add(waiter); }
+                waiters.RemoveAll(w => !w.Token.IsCancellationRequested);
+            }
+        }
+        if (waiters is null) return;
+        foreach (var waiter in waiters)
+        {
+            if (waiter.Token.IsCancellationRequested) { waiter.Registration.Dispose(); Finish(waiter, null, "cancelled", cancelledJob: true); continue; }
+            waiter.Registration.Dispose();
+            Bitmap? copy = null;
+            var copyFailed = false;
+            try { copy = picture is null ? null : ThumbnailMemoryCache.Copy(picture); } catch { copyFailed = true; }
+            if (copy is null && !copyFailed) Remember(waiter.Request.Key);
+            waiter.Timing.Source = ThumbnailSource.Decoded;
+            Finish(waiter, copy, copy is null ? "failed" : "decoded");
+        }
     }
 
     private static int CompareDecode(Job a, Job b)
@@ -629,18 +754,42 @@ internal sealed class ThumbnailScheduler
     {
         Bitmap? result = null;
         var finished = false;
+        var workEnded = false;
         var prepared = job.Prepared ?? new ThumbnailPrepared();
         var timing = job.Timing;
         var preparedOwnedByWork = false;
+        // The lane is given back before the job completes, so whoever awaits the job sees it free (5.2.5).
+        var laneReleased = false;
+        void ReleaseLane()
+        {
+            if (laneReleased) return;
+            laneReleased = true;
+            if (!preparedOwnedByWork) prepared.Dispose(); // the bytes the I/O stage read (a decode given up on owns them until it ends)
+            lock (_gate)
+            {
+                if (!preparedOwnedByWork) ReleaseReservation(job);
+                _running--;
+                FreeLane(_decodeLaneBusy, lane);
+            }
+        }
         try
         {
             job.Registration.Dispose();
             timing.DecodeLane = lane;
             timing.DecodeStartedAt = Stopwatch.GetTimestamp();
-            if (job.Token.IsCancellationRequested) { Finish(job, null, "cancelled", cancelledJob: true); return; }
+            if (job.Token.IsCancellationRequested)
+            {
+                workEnded = true;
+                EndDecodeWork(job, null, ran: false); // identical requests that waited for it decode the file themselves
+                ReleaseLane();
+                Finish(job, null, "cancelled", cancelledJob: true);
+                return;
+            }
             var request = job.Request;
+            var engineWait = new NativeWaitClock();
             var work = Task.Run(() =>
             {
+                using var waitScope = NativeWaitClock.Use(engineWait); // engine slot waits are not counted against the time limit
                 try
                 {
                     var started = Stopwatch.GetTimestamp();
@@ -651,38 +800,56 @@ internal sealed class ThumbnailScheduler
                 }
                 catch { return null; } // an undecodable file is a glyph, never an error
             });
-            using var timerCts = new CancellationTokenSource();
-            var timer = Task.Delay(Timeout, timerCts.Token);
-            var winner = await Task.WhenAny(work, timer).ConfigureAwait(false);
-            if (winner == work)
+            if (await WaitForDecodeAsync(work, engineWait).ConfigureAwait(false))
             {
-                timerCts.Cancel(); // no timer left running for a decode that finished
                 result = await work.ConfigureAwait(false);
                 finished = true;
+                workEnded = true;
                 if (result is null) Remember(request.Key);
+                EndDecodeWork(job, result); // identical requests that waited get a copy first
+                ReleaseLane();
                 if (job.Token.IsCancellationRequested) { result?.Dispose(); result = null; Finish(job, null, "cancelled", cancelledJob: true); }
                 else Finish(job, result, result is null ? "failed" : "decoded");
                 return;
             }
-            // Timed out: give the lane back, count the decode as abandoned and discard its picture when it ends.
+            // Timed out: give the lane back, count the decode as abandoned and discard its picture when it ends. Its engine slot and its
+            // file stay taken until it really ends (EndDecodeWork in the continuation).
             Interlocked.Increment(ref _timedOut);
             Interlocked.Increment(ref _abandoned);
             Remember(request.Key);
             var timedOutKey = request.Key;
             preparedOwnedByWork = true;
+            workEnded = true; // the continuation ends it
+            List<Job>? waitersOfGivenUp;
+            lock (_gate)
+            {
+                job.GivenUp = true;
+                waitersOfGivenUp = _decodeWaiters.Remove(job.DupKey, out var waiting) ? waiting : null;
+            }
             _ = work.ContinueWith(t =>
             {
-                if (t.IsCompletedSuccessfully && t.Result is { } late)
+                var late = t.IsCompletedSuccessfully ? t.Result : null;
+                // It was only slow: the decode stored its thumbnail in the disk cache, so the file is worth another request.
+                if (late is not null) _failed.TryRemove(timedOutKey, out _);
+                try { EndDecodeWork(job, late); }
+                catch { /* a continuation on the pool must not throw */ }
+                finally
                 {
-                    // It was only slow: the decode stored its thumbnail in the disk cache, so the file is worth another request.
-                    _failed.TryRemove(timedOutKey, out _);
-                    late.Dispose();
+                    late?.Dispose();
+                    prepared.Dispose();
+                    lock (_gate) ReleaseReservation(job);
+                    Interlocked.Decrement(ref _abandoned);
+                    Pump();
                 }
-                prepared.Dispose();
-                lock (_gate) ReleaseReservation(job);
-                Interlocked.Decrement(ref _abandoned);
-                Pump();
             }, TaskScheduler.Default);
+            if (waitersOfGivenUp is not null)
+                foreach (var waiter in waitersOfGivenUp)
+                {
+                    waiter.Registration.Dispose();
+                    if (waiter.Token.IsCancellationRequested) Finish(waiter, null, "cancelled", cancelledJob: true);
+                    else Finish(waiter, null, "timeout", timedOut: true);
+                }
+            ReleaseLane();
             Finish(job, null, "timeout", timedOut: true);
         }
         catch (Exception ex)
@@ -693,18 +860,46 @@ internal sealed class ThumbnailScheduler
         }
         finally
         {
+            if (!workEnded)
+            {
+                try { EndDecodeWork(job, null, ran: false); } // never leave an engine slot or a file marked as decoding
+                catch { /* the lane is released below whatever happens */ }
+            }
             if (!preparedOwnedByWork)
             {
                 prepared.Dispose();
                 lock (_gate) ReleaseReservation(job);
             }
-            lock (_gate)
-            {
-                _running--;
-                FreeLane(_decodeLaneBusy, lane);
-            }
+            ReleaseLane();
             Pump();
             EmitBurstIfIdle();
+        }
+    }
+
+    /// <summary>
+    /// 5.2.5: true when <paramref name="work"/> finished within <see cref="Timeout"/>, not counting the time it spent waiting for an
+    /// engine slot (<paramref name="engineWait"/>), and within <see cref="Timeout"/> + <see cref="MaxEngineWait"/> in all.
+    /// </summary>
+    private async Task<bool> WaitForDecodeAsync(Task<Bitmap?> work, NativeWaitClock engineWait)
+    {
+        var limit = Timeout;
+        if (limit == System.Threading.Timeout.InfiniteTimeSpan) { await work.ConfigureAwait(false); return true; }
+        var started = Stopwatch.GetTimestamp();
+        var hardLimit = limit + (MaxEngineWait > TimeSpan.Zero ? MaxEngineWait : TimeSpan.Zero);
+        while (true)
+        {
+            if (work.IsCompleted) return true;
+            var elapsed = Stopwatch.GetElapsedTime(started);
+            var remaining = limit - (elapsed - engineWait.Waited);
+            if (elapsed >= hardLimit || remaining <= TimeSpan.Zero) return work.IsCompleted;
+            if (elapsed + remaining > hardLimit) remaining = hardLimit - elapsed;
+            using var timerCts = new CancellationTokenSource();
+            var winner = await Task.WhenAny(work, Task.Delay(remaining, timerCts.Token)).ConfigureAwait(false);
+            if (winner == work)
+            {
+                timerCts.Cancel(); // no timer left running for a decode that finished
+                return true;
+            }
         }
     }
 
@@ -761,7 +956,7 @@ internal sealed class ThumbnailScheduler
         int tiles, timedOutCount;
         lock (_gate)
         {
-            if (_burstTiles == 0 || _ioPending.Count + _decodePending.Count + _running + _ioRunning + WaiterCount() != 0) return;
+            if (_burstTiles == 0 || _ioPending.Count + _decodePending.Count + _running + _ioRunning + WaiterCount() + DecodeWaiterCount() != 0) return;
             tiles = _burstTiles;
             timedOutCount = _burstTimedOut;
             total = ThumbnailTiming.Ms(_burstStart, Stopwatch.GetTimestamp());
@@ -801,6 +996,10 @@ internal sealed class ThumbnailScheduler
         public CancellationToken Token { get; }
         public ThumbnailTiming Timing { get; }
         public ThumbnailIoPlan Plan { get; set; }
+        /// <summary>5.2.5: the engine its decode runs in (the scheduler's per-engine limits).</summary>
+        public ThumbnailEngine Engine { get; set; }
+        /// <summary>5.2.5: its decode outlived the time limit and still runs (set under the gate).</summary>
+        public bool GivenUp { get; set; }
         /// <summary>Identifies the exact file version and tile width: two jobs with the same key would read and decode the same thing.</summary>
         public string DupKey => _dupKey ??= Request.Key + "|" + Request.Width;
         private string? _dupKey;

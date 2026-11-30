@@ -202,6 +202,59 @@ public sealed class DecodeCrashGuardTests : IDisposable
     }
 
     [Fact]
+    public void ASessionThatEndedWithoutACleanExit_IsReported_EvenWithNoDecodeRunning_AndListsRecentDecodesWithoutSkippingThem()
+    {
+        // 5.2.5 (issue #7): the reporter's Glide ended on a thread Glide does not own, after the decode that started the work had
+        // finished; crash.log stayed empty.
+        var finished = WriteFile("finished-just-before.pdf");
+        DecodeCrashGuard.Initialize(_root, "test");
+        using (var scope = DecodeCrashGuard.Enter(finished, "pdf", isolate: false)) Assert.False(scope.Skip);
+        LeaveJournalOfEndedProcess(); // nothing was running when it ended
+        Restart();
+
+        var log = File.ReadAllText(Path.Combine(_root, "crash.log"));
+        Assert.Contains("previous_session_ended_unexpectedly", log, StringComparison.Ordinal);
+        Assert.DoesNotContain("previous_session_ended_while_decoding", log, StringComparison.Ordinal);
+        Assert.Contains("recent pdf: " + finished, DecodeCrashGuard.LastStartupReport, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(DecodeCrashGuard.Snapshot); // a decode that finished is evidence, never held against its file
+    }
+
+    [Fact]
+    public void RecentDecodes_AreListedNextToTheRunningOnes_AndOnlyTheRunningOnesBecomeSuspects()
+    {
+        var recent = WriteFile("recent.jpg");
+        var running = WriteFile("running.tif");
+        DecodeCrashGuard.Initialize(_root, "test");
+        using (DecodeCrashGuard.Enter(recent, "thumbnail")) { }
+        using (DecodeCrashGuard.Enter(running, "thumbnail"))
+            LeaveJournalOfEndedProcess();
+        Restart();
+
+        var report = DecodeCrashGuard.LastStartupReport!;
+        Assert.Contains("thumbnail: " + running, report, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("recent thumbnail: " + recent, report, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("previous_session_ended_while_decoding", File.ReadAllText(Path.Combine(_root, "crash.log")), StringComparison.Ordinal);
+        Assert.Equal(DecodeCrashGuard.EntryState.Suspect, DecodeCrashGuard.Snapshot[running].State);
+        Assert.False(DecodeCrashGuard.Snapshot.ContainsKey(recent));
+    }
+
+    [Fact]
+    public void OnlyDecodesThatEndedInTheLastSecondsBeforeTheEnd_AreRecent()
+    {
+        var now = DateTime.UtcNow.Ticks;
+        var journal = new DecodeCrashGuard.Journal(1, 1, Clean: false, LastActivityTicks: now, Running: [], Recent:
+        [
+            new DecodeCrashGuard.RecentDecode(@"C:\a\old.pdf", "pdf", now - TimeSpan.FromMinutes(5).Ticks),
+            new DecodeCrashGuard.RecentDecode(@"C:\a\new.pdf", "pdf", now - TimeSpan.FromSeconds(2).Ticks),
+            new DecodeCrashGuard.RecentDecode(@"C:\a\newer.pdf", "pdf", now - TimeSpan.FromSeconds(1).Ticks),
+        ]);
+
+        var recent = DecodeCrashGuard.RecentBefore(journal);
+
+        Assert.Equal(new[] { @"C:\a\newer.pdf", @"C:\a\new.pdf" }, recent.Select(r => r.Path));
+    }
+
+    [Fact]
     public void WithoutInitialize_NothingIsJournaledOrSkipped()
     {
         var file = WriteFile("any.jpg");

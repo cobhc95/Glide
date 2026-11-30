@@ -1,4 +1,5 @@
 #include "GlideCmyk.h"
+#include "GlideGuard.h"
 #include <windows.h>
 #include <wincodec.h>
 #include <algorithm>
@@ -20,7 +21,7 @@ struct Lut
 
 std::unique_ptr<Lut> BuildLut()
 {
-    const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT init = GlideCoInitializeMta();
     const bool mustUninit = SUCCEEDED(init);
     if (FAILED(init) && init != RPC_E_CHANGED_MODE) return nullptr;
     std::unique_ptr<Lut> lut;

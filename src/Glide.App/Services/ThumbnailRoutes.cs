@@ -29,6 +29,46 @@ internal enum ThumbnailRoute
 }
 
 /// <summary>
+/// 5.2.5 (GitHub issue #7): the native engine a thumbnail decode runs in, for the engines with a hard limit on concurrent calls
+/// (<see cref="NativeWorkGate"/>). The scheduler never starts more decodes of one engine than its limit, counting decodes that timed
+/// out and still run, so lanes do not pile up waiting for an engine slot.
+/// </summary>
+internal enum ThumbnailEngine
+{
+    /// <summary>No shared engine limit (Glide's own decoders, WIC): bounded by the decode lanes only.</summary>
+    Unlimited = 0,
+    /// <summary>The Windows PDF engine with WARP Direct3D (<see cref="PdfPageRenderer.MaxConcurrentRenders"/>).</summary>
+    Pdf = 1,
+    /// <summary>SVG: Direct2D on WARP for plain documents, Svg.Skia otherwise.</summary>
+    Svg = 2,
+    /// <summary>A codec plug-in (HEIC, AVIF, JPEG XL, JPEG 2000; <see cref="NativeCodecProvider.MaxConcurrentDecodes"/>).</summary>
+    Codec = 3,
+}
+
+internal static class ThumbnailEngines
+{
+    public const int Count = 4;
+
+    public static ThumbnailEngine For(string? path) => ThumbnailRoutes.RouteFor(path) switch
+    {
+        ThumbnailRoute.Pdf => ThumbnailEngine.Pdf,
+        ThumbnailRoute.Svg => ThumbnailEngine.Svg,
+        ThumbnailRoute.Provider => ThumbnailEngine.Codec,
+        _ => ThumbnailEngine.Unlimited,
+    };
+
+    /// <summary>The most decodes of <paramref name="engine"/> the scheduler runs at once (the engine's own gate, so no lane waits on it).</summary>
+    public static int DefaultLimit(ThumbnailEngine engine) => engine switch
+    {
+        ThumbnailEngine.Pdf => PdfPageRenderer.MaxConcurrentRenders,
+        // Direct2D slots plus Svg.Skia drawing the rest (an SVG that finds Direct2D busy is drawn by Svg.Skia, on the CPU).
+        ThumbnailEngine.Svg => SvgTileRenderer.MaxConcurrentDirect2D + Math.Clamp(Environment.ProcessorCount / 4, 2, 6),
+        ThumbnailEngine.Codec => NativeCodecProvider.MaxConcurrentDecodes,
+        _ => int.MaxValue,
+    };
+}
+
+/// <summary>
 /// Which decoder produces the Explorer-tab thumbnail of a file, decided by extension only (so a tile never reads the file to
 /// choose). Before 5.2.0 the tab asked for a thumbnail for 11 suffixes; now every format the viewer opens has a route
 /// (the cheapest reduced-size path of its decoder), and <see cref="ThumbnailRoute.None"/> is only returned for suffixes the

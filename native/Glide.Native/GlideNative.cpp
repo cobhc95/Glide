@@ -144,7 +144,7 @@ static int GlideProbeImageWUnguarded(const wchar_t* path, GlideImageInfo* info)
     if (!path || !info) return 0;
     *info = {};
 
-    const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT init = GlideCoInitializeMta();
     const bool mustUninit = SUCCEEDED(init);
     if (FAILED(init) && init != RPC_E_CHANGED_MODE) return 0;
 
@@ -431,7 +431,7 @@ static int DecodeImageBoundedW(const wchar_t* path, std::uint32_t maxWidth, std:
     const bool usePreviewLevel = stagedProgressivePreview && !GlideIsJpegPath(path);
     if (maxWidth > 0 && maxHeight > 0 && GlideTurboDecodeBounded(path, maxWidth, maxHeight, !usePreviewLevel, image)) return 1;
     *image = {};
-    const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT init = GlideCoInitializeMta();
     const bool mustUninit = SUCCEEDED(init);
     if (FAILED(init) && init != RPC_E_CHANGED_MODE) return 0;
 
@@ -620,8 +620,10 @@ static void OrientIntoSurface(const std::uint8_t* source, std::uint32_t width, s
     };
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
-    const std::uint32_t threads = (static_cast<std::uint64_t>(width) * height >= 4'000'000ull)
+    const std::uint32_t wanted = (static_cast<std::uint64_t>(width) * height >= 4'000'000ull)
         ? std::clamp<std::uint32_t>(si.dwNumberOfProcessors, 1u, 8u) : 1u;
+    GlideHelperThreads helpers(wanted - 1); // 5.2.5: from the process-wide budget (GlideGuard.h)
+    const std::uint32_t threads = 1 + helpers.granted;
     const std::uint32_t rows = ((height + threads - 1) / threads + 63) / 64 * 64;
     std::vector<std::thread> workers;
     try
@@ -642,6 +644,8 @@ static void OrientIntoSurface(const std::uint8_t* source, std::uint32_t width, s
 static bool CopyBandsParallel(const wchar_t* path, IWICFormatConverter* firstBand, UINT width, UINT height,
                               std::uint32_t stride, std::uint8_t* destination, unsigned bands)
 {
+    GlideHelperThreads helpers(bands > 0 ? bands - 1 : 0); // 5.2.5: one band per helper the process-wide budget grants
+    bands = 1 + helpers.granted;
     const UINT rowsPerBand = (height + bands - 1) / bands;
     std::atomic<bool> ok{ true };
     auto decodeBand = [&](unsigned band)
@@ -657,7 +661,7 @@ static bool CopyBandsParallel(const wchar_t* path, IWICFormatConverter* firstBan
             if (FAILED(firstBand->CopyPixels(&rect, stride, bytes, target))) ok = false;
             return;
         }
-        const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const HRESULT init = GlideCoInitializeMta();
         const bool mustUninit = SUCCEEDED(init);
         IWICImagingFactory* factory = nullptr;
         IWICBitmapDecoder* decoder = nullptr;
@@ -731,7 +735,7 @@ static int GlideDecodeImageIntoWUnguarded(const wchar_t* path, GlideSurfaceAlloc
     // not the better choice; if it fails after the surface exists, WIC decodes into that same surface.
     if (!turboSurface && GlideIsTiffPath(path) &&
         GlideTiffDecodeInto(path, allocate, context, &turboSurface, &turboStride, &turboWidth, &turboHeight)) return 1;
-    const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT init = GlideCoInitializeMta();
     const bool mustUninit = SUCCEEDED(init);
     if (FAILED(init) && init != RPC_E_CHANGED_MODE) return 0;
 
@@ -942,7 +946,7 @@ static int GlideDecodeImageBoundedExWUnguarded(const wchar_t* path, std::uint32_
 static bool DecodeBoxBand(const wchar_t* path, UINT width, UINT height, std::uint32_t k, UINT outWidth, UINT outRowBegin, UINT outRowEnd,
                           std::uint8_t* out)
 {
-    const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT init = GlideCoInitializeMta();
     const bool mustUninit = SUCCEEDED(init);
     IWICImagingFactory* factory = nullptr;
     IWICBitmapDecoder* decoder = nullptr;
@@ -1013,7 +1017,8 @@ static bool DecodeBandedBoxReduced(const wchar_t* path, UINT width, UINT height,
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
     const unsigned cores = std::clamp<unsigned>(si.dwNumberOfProcessors, 1u, 8u);
-    const unsigned bands = std::max(1u, std::min(cores, outHeight / 8u));
+    GlideHelperThreads helpers(std::max(1u, std::min(cores, outHeight / 8u)) - 1); // 5.2.5: process-wide budget
+    const unsigned bands = 1 + helpers.granted;
     const UINT rowsPerBand = (outHeight + bands - 1) / bands;
     std::atomic<bool> ok{ true };
     auto run = [&](unsigned band)
@@ -1076,7 +1081,7 @@ static bool TryEmbeddedThumbnail(IWICImagingFactory* factory, IWICBitmapFrameDec
 
 static int DecodeThumbnailWic(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image)
 {
-    const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT init = GlideCoInitializeMta();
     const bool mustUninit = SUCCEEDED(init);
     if (FAILED(init) && init != RPC_E_CHANGED_MODE) return 0;
     IWICImagingFactory* factory = nullptr;
@@ -1182,7 +1187,7 @@ static int DecodeShellPreviewBoundedW(const wchar_t* path, std::uint32_t maxWidt
     maxWidth = std::clamp<std::uint32_t>(maxWidth ? maxWidth : 2048u, 64u, 8192u);
     maxHeight = std::clamp<std::uint32_t>(maxHeight ? maxHeight : 2048u, 64u, 8192u);
 
-    const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT init = GlideCoInitializeMta();
     const bool mustUninit = SUCCEEDED(init);
     if (FAILED(init) && init != RPC_E_CHANGED_MODE) return 0;
 
@@ -1351,7 +1356,7 @@ namespace
         bool ok = false;
         ComScope()
         {
-            const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            const HRESULT hr = GlideCoInitializeMta();
             uninit = SUCCEEDED(hr);
             ok = SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE;
         }

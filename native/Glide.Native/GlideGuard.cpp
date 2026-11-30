@@ -1,7 +1,86 @@
 // See GlideGuard.h. The filter decides which faults a decode may survive and remembers the last one per thread.
 #include "GlideGuard.h"
+#include <objbase.h>
 #include <malloc.h>
+#include <algorithm>
+#include <atomic>
 #include <cwchar>
+
+thread_local int g_glideGuardDepth = 0;
+
+namespace
+{
+using CoIncrementMTAUsageFn = HRESULT(WINAPI*)(CO_MTA_USAGE_COOKIE*);
+
+// 1 = the MTA usage was incremented (kept for the process), 0 = not available (Windows 7, combase without the export).
+int KeepMtaAliveOnce()
+{
+    static const int kept = []
+    {
+        const HMODULE combase = LoadLibraryExW(L"combase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!combase) return 0;
+        const auto increment = reinterpret_cast<CoIncrementMTAUsageFn>(GetProcAddress(combase, "CoIncrementMTAUsage"));
+        if (!increment) return 0;
+        CO_MTA_USAGE_COOKIE cookie = nullptr; // never passed to CoDecrementMTAUsage: the MTA lives as long as the process
+        return SUCCEEDED(increment(&cookie)) ? 1 : 0;
+    }();
+    return kept;
+}
+
+std::atomic<int> g_helperThreads{ 0 };
+
+int HelperThreadCap()
+{
+    static const int cap = []
+    {
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        return std::clamp<int>(static_cast<int>(si.dwNumberOfProcessors) * 2, 8, 64);
+    }();
+    return cap;
+}
+} // namespace
+
+void GlideKeepMtaAlive() { (void)KeepMtaAliveOnce(); }
+
+HRESULT GlideCoInitializeMta()
+{
+    GlideKeepMtaAlive();
+    return CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+}
+
+unsigned GlideAcquireHelperThreads(unsigned wanted)
+{
+    if (wanted == 0) return 0;
+    const int cap = HelperThreadCap();
+    int current = g_helperThreads.load();
+    for (;;)
+    {
+        const int room = cap - current;
+        if (room <= 0) return 0;
+        const int take = std::min<int>(room, static_cast<int>(std::min<unsigned>(wanted, 64u)));
+        if (g_helperThreads.compare_exchange_weak(current, current + take)) return static_cast<unsigned>(take);
+    }
+}
+
+void GlideReleaseHelperThreads(unsigned granted)
+{
+    if (granted > 0) g_helperThreads.fetch_sub(static_cast<int>(granted));
+}
+
+// 5.2.5: called once at start by the app (Program.cs), before any decode, so the MTA exists from the first picture on.
+// Returns 1 when the MTA is kept alive for the process.
+extern "C" __declspec(dllexport) int __cdecl GlideKeepProcessMtaAlive()
+{
+    return KeepMtaAliveOnce();
+}
+
+// Tests: helper threads in use now, and the budget.
+extern "C" __declspec(dllexport) int __cdecl GlideHelperThreadsInUse(int* cap)
+{
+    if (cap) *cap = HelperThreadCap();
+    return g_helperThreads.load();
+}
 
 namespace
 {

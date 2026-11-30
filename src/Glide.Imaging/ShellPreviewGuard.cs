@@ -38,6 +38,15 @@ public static class ShellPreviewGuard
     /// <summary>Abandoned workers still stuck inside a handler: past this no new Shell call is started (each stuck call holds a thread).</summary>
     internal const int MaxAbandonedWorkers = 4;
 
+    /// <summary>
+    /// 5.2.5 (GitHub issue #7): Shell calls running at once, finished or not (a worker keeps its slot until its call returns, also after
+    /// its caller gave up). Before, only the abandoned workers were counted, so any number of live Shell calls could run side by side.
+    /// </summary>
+    internal const int MaxLiveShellCalls = 4;
+
+    /// <summary>The gate of the Shell calls (STA workers); replaced by <see cref="ResetForTests"/>.</summary>
+    internal static NativeWorkGate ShellGate { get; private set; } = new("shell", MaxLiveShellCalls);
+
     /// <summary>The time limit of one call. Tests shorten it.</summary>
     public static TimeSpan Timeout { get; set; } = DefaultTimeout;
 
@@ -65,6 +74,16 @@ public static class ShellPreviewGuard
     {
         TimedOut.Clear();
         Timeout = DefaultTimeout;
+        ShellGate = new NativeWorkGate("shell", MaxLiveShellCalls); // workers of an earlier test release into the old gate
+    }
+
+    /// <summary>
+    /// 5.2.5: remembers <paramref name="path"/> (this version of it) as hanging, as if a guarded Shell call had outlived the limit. Used
+    /// by Shell calls that run on their own thread under their own watch (the Explorer tab's Windows thumbnail-cache probe).
+    /// </summary>
+    public static void RememberTimedOut(string path)
+    {
+        if (!string.IsNullOrEmpty(path)) Remember(KeyOf(path));
     }
 
     /// <summary>Makes <paramref name="token"/> the cancellation of the Shell calls made on this thread until the scope is disposed.</summary>
@@ -97,7 +116,13 @@ public static class ShellPreviewGuard
     /// <see cref="IDisposable"/> and arrives after the caller gave up is disposed), the apartment of the worker, its name, and an
     /// own time limit (<paramref name="timeout"/>; null = <see cref="Timeout"/>).
     /// </summary>
-    internal static bool TryRun<T>(string path, Func<T?> work, out T result, ApartmentState apartment, string threadName, TimeSpan? timeout)
+    /// <remarks>
+    /// 5.2.5: every call holds a slot of <paramref name="gate"/> (the Shell gate for STA calls when none is given) from before its
+    /// worker starts until its native call returns, also after this caller gave up (<see cref="NativeWorkGate.Ticket"/>). The caller
+    /// waits up to <paramref name="gateWait"/> (default: the time limit) for a slot; with none, the call is not made (false).
+    /// </remarks>
+    internal static bool TryRun<T>(string path, Func<T?> work, out T result, ApartmentState apartment, string threadName, TimeSpan? timeout,
+        NativeWorkGate? gate = null, long bytes = 0, TimeSpan? gateWait = null)
         where T : class
     {
         result = null!;
@@ -108,43 +133,60 @@ public static class ShellPreviewGuard
         if (Volatile.Read(ref _abandonedWorkers) >= MaxAbandonedWorkers) return false;
 
         var limit = timeout ?? Timeout;
-        // 5.2.4: the worker journals the file itself (it can outlive this wait); its caller holds the suspect gate if one is needed.
-        var kind = apartment == ApartmentState.MTA ? "pdf" : "shell";
-        var job = new Job<T>(() =>
+        gate ??= apartment == ApartmentState.STA ? ShellGate : null;
+        var ticket = gate?.TryEnter(bytes, gateWait ?? limit, token);
+        if (gate is not null && ticket is null) return false; // the engine is busy: no picture this time, nothing remembered
+        try
         {
-            using var crashGuard = DecodeCrashGuard.Enter(path, kind, isolate: false);
-            return crashGuard.Skip ? null : work();
-        });
-        var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        var worker = new Thread(job.Run) { IsBackground = true, Name = threadName };
-        worker.SetApartmentState(apartment);
-        worker.Start();
-
-        var finished = token.CanBeCanceled
-            ? WaitHandle.WaitAny(new[] { job.Done.WaitHandle, token.WaitHandle }, limit) == 0
-            : job.Done.Wait(limit);
-        if (finished)
-        {
-            lock (job.Gate)
+            // 5.2.4: the worker journals the file itself (it can outlive this wait); its caller holds the suspect gate if one is needed.
+            var kind = apartment == ApartmentState.MTA ? "pdf" : "shell";
+            var job = new Job<T>(() =>
             {
-                if (job.Result is null) return false;
-                result = job.Result;
-                job.Result = null;
-                return true;
+                if (ticket is not null && !ticket.Claim()) return null; // the caller gave up before this worker started: no native call
+                try
+                {
+                    using var crashGuard = DecodeCrashGuard.Enter(path, kind, isolate: false);
+                    return crashGuard.Skip ? null : work();
+                }
+                finally { ticket?.ReleaseByWorker(); } // only now, when the native call has returned, is the slot free
+            });
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            var worker = new Thread(job.Run) { IsBackground = true, Name = threadName };
+            worker.SetApartmentState(apartment);
+            try { worker.Start(); }
+            catch (Exception ex) when (ex is OutOfMemoryException or ThreadStartException) { return false; } // no thread to spare: no picture
+
+            var finished = token.CanBeCanceled
+                ? WaitHandle.WaitAny(new[] { job.Done.WaitHandle, token.WaitHandle }, limit) == 0
+                : job.Done.Wait(limit);
+            if (finished)
+            {
+                lock (job.Gate)
+                {
+                    if (job.Result is null) return false;
+                    result = job.Result;
+                    job.Result = null;
+                    return true;
+                }
             }
-        }
 
-        if (token.IsCancellationRequested)
+            if (token.IsCancellationRequested)
+            {
+                // The user moved on. The worker may still finish inside the limit (a slow file, not a hanging one): only a worker that
+                // is still inside the handler when the limit passes marks the file.
+                var remaining = limit - System.Diagnostics.Stopwatch.GetElapsedTime(started);
+                job.Abandon(key, rememberNow: remaining <= TimeSpan.Zero, remaining);
+                throw new OperationCanceledException(token);
+            }
+
+            job.Abandon(key, rememberNow: true, TimeSpan.Zero);
+            return false;
+        }
+        finally
         {
-            // The user moved on. The worker may still finish inside the limit (a slow file, not a hanging one): only a worker that
-            // is still inside the handler when the limit passes marks the file.
-            var remaining = limit - System.Diagnostics.Stopwatch.GetElapsedTime(started);
-            job.Abandon(key, rememberNow: remaining <= TimeSpan.Zero, remaining);
-            throw new OperationCanceledException(token);
+            // A worker that claimed the slot gives it back when its call returns; one that never started (or never claimed it) did not.
+            ticket?.ReleaseIfUnclaimed();
         }
-
-        job.Abandon(key, rememberNow: true, TimeSpan.Zero);
-        return false;
     }
 
     private static string KeyOf(string path)

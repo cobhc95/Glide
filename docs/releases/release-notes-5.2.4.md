@@ -25,10 +25,6 @@ On "only pictures and PDFs show" in the Explorer tab: that is **Settings > Windo
 - Nothing is ever overwritten: if a file with that name is back, or the item is no longer in the Recycle Bin (emptied, too large for the bin, or on a network drive), you get a short message and nothing changes. Shift+Delete without the delay cannot be undone.
 - **Undo delete** is also in the picture menu and the Explorer menus, and can be moved to another key in **Settings > Hotkeys**. Ctrl+Z inside a text box still undoes typing.
 
-## 💾 Setup size
-
-19.7 MB, about 78 KB (0.4 %) larger than 5.2.3.
-
 ## Downloads
 
 - `Glide.Setup.exe`: installer (Windows 10 1607 or later, x64)

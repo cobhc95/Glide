@@ -137,6 +137,9 @@ internal interface IThumbnailPipeline
     /// <summary>True when the persistent disk cache already holds this tile (used to skip look-ahead work). Default: unknown = false.</summary>
     bool IsDiskCached(in ThumbnailRequest request) => false;
 
+    /// <summary>5.2.5: the native engine the decode stage runs this request in (the scheduler's per-engine limits). Default: from the suffix.</summary>
+    ThumbnailEngine EngineFor(in ThumbnailRequest request) => ThumbnailEngines.For(request.Path);
+
     /// <summary>The decode stage. Null = the file cannot be decoded (the tile keeps its glyph).</summary>
     Bitmap? Decode(in ThumbnailRequest request, ThumbnailPrepared prepared, ThumbnailTiming timing);
 }
@@ -227,11 +230,11 @@ internal sealed class ThumbnailPipeline : IThumbnailPipeline
             }
             // 5.2.0: not for a JPEG read into memory: the shell probe costs 35 - 60 ms per file in a real folder, Glide's own decode of
             // the bytes 10 - 20 ms (a 45 MP progressive file through the DC-only reader), so the probe only delayed those tiles.
-            if (UseWindowsCache && ThumbnailRoutes.CanThumbnail(request.Path) && !(plan == ThumbnailIoPlan.Bytes && ThumbnailRoutes.RouteFor(request.Path) == ThumbnailRoute.Jpeg))
+            if (UseWindowsCache && WantsWindowsCache(request.Path, plan))
             {
                 started = Stopwatch.GetTimestamp();
                 Bitmap? shell = null;
-                try { shell = WindowsCacheProbe is { } probe ? probe(request.Path, width) : ProbeWindowsCache(request.Path, width); }
+                try { shell = ProbeWindowsCacheLimited(request.Path, width, WindowsCacheProbe); }
                 catch { /* a shell that cannot answer is a miss */ }
                 timing.WindowsCacheMs = ThumbnailTiming.Ms(started, Stopwatch.GetTimestamp());
                 if (shell is not null)
@@ -250,6 +253,59 @@ internal sealed class ThumbnailPipeline : IThumbnailPipeline
             prepared = new ThumbnailPrepared();
         }
         return prepared;
+    }
+
+    /// <summary>
+    /// 5.2.5 (GitHub issue #7): Windows thumbnail-cache probes running at once, across every Explorer tab. A probe runs the Shell and
+    /// whatever hooks into it (antivirus, cloud drives, shell extensions) on the I/O lane's thread, in the multithreaded apartment;
+    /// before, every I/O lane (up to 32) could be inside one at the same time, with no limit on how long. Past the limit a file is
+    /// simply not looked up there (its own decode runs), so the I/O lanes never wait for the Shell.
+    /// </summary>
+    internal const int MaxWindowsCacheProbes = 4;
+
+    /// <summary>A probe that takes longer than this marks its file as hanging for every Shell route (<see cref="ShellPreviewGuard"/>), so it is never asked again this session.</summary>
+    internal static TimeSpan WindowsCacheProbeLimit { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>The probe gate. Synchronous use: the probe runs on the I/O lane's own thread, which holds the slot until the Shell returns, so a probe that hangs keeps its slot (at most <see cref="MaxWindowsCacheProbes"/> lanes can ever be stuck in the Shell).</summary>
+    internal static NativeWorkGate WindowsCacheGate { get; private set; } = new("windows-thumbnail-cache", MaxWindowsCacheProbes);
+
+    /// <summary>Tests: a fresh gate and the default time limit.</summary>
+    internal static void ResetWindowsCacheGateForTests()
+    {
+        WindowsCacheGate = new NativeWorkGate("windows-thumbnail-cache", MaxWindowsCacheProbes);
+        WindowsCacheProbeLimit = TimeSpan.FromSeconds(5);
+    }
+
+    /// <summary>
+    /// Whether the I/O stage asks Windows' thumbnail cache for this file. Not for a JPEG read into memory (5.2.0, see above), and
+    /// 5.2.5: not for a PDF. A PDF's cached thumbnail comes from whichever PDF handler the PC has (Edge, Acrobat, others), and the
+    /// cache lookup runs through that Shell code, while Glide draws the page itself under a hard limit (one engine, a time limit, a
+    /// bounded number at once) and keeps the result in its own disk cache. A folder of new PDFs (issue #7: a batch of PDFs moved in)
+    /// is not in Windows' cache anyway, so the probe was pure cost there.
+    /// </summary>
+    internal static bool WantsWindowsCache(string path, ThumbnailIoPlan plan)
+    {
+        var route = ThumbnailRoutes.RouteFor(path);
+        if (route is ThumbnailRoute.None or ThumbnailRoute.Pdf) return false;
+        return !(plan == ThumbnailIoPlan.Bytes && route == ThumbnailRoute.Jpeg);
+    }
+
+    /// <summary>
+    /// The probe (<paramref name="probe"/>, or the Shell when null) under the probe gate and time memory: a file that hung a Shell call
+    /// before is not asked, no more than <see cref="MaxWindowsCacheProbes"/> probes run at once (a miss when all are busy), and a probe
+    /// that outlives <see cref="WindowsCacheProbeLimit"/> marks its file as hanging.
+    /// </summary>
+    internal static Bitmap? ProbeWindowsCacheLimited(string path, int width, Func<string, int, Bitmap?>? probe = null)
+    {
+        if (ShellPreviewGuard.IsKnownTimedOut(path) || DecodeCrashGuard.IsSkipped(path)) return null;
+        using var slot = WindowsCacheGate.TryEnter(0, TimeSpan.Zero);
+        if (slot is null) return null; // every probe slot is busy: a miss, the file's own decode runs
+        using var watchdog = new Timer(static state =>
+        {
+            try { ShellPreviewGuard.RememberTimedOut((string)state!); }
+            catch { /* a timer callback must never throw (thread pool) */ }
+        }, path, WindowsCacheProbeLimit, Timeout.InfiniteTimeSpan);
+        return probe is not null ? probe(path, width) : ProbeWindowsCache(path, width);
     }
 
     /// <summary>Windows' thumbnail cache only (never extracts): the cached picture scaled into a square box of the tile width.</summary>

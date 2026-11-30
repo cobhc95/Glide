@@ -25,6 +25,19 @@ internal sealed class NativeCodecProvider : ICodecSurfaceProvider, IDisposable
     private EncodeSurfaceDelegate? _encode;
     private int _disposed;
 
+    /// <summary>
+    /// 5.2.5 (GitHub issue #7): plug-in decodes at once, for every provider and caller (Explorer tiles, the viewer, prefetch): a quarter
+    /// of the logical processors, 2..4. A plug-in decode starts up to one thread per logical processor of its own (libheif, dav1d,
+    /// libjxl), so 12 thumbnail lanes on HEIC / AVIF / JPEG XL files started hundreds of threads. The decode runs on the thread that
+    /// takes the slot, so nothing can outlive it (synchronous use of the gate).
+    /// </summary>
+    public static int MaxConcurrentDecodes { get; } = Math.Clamp(Environment.ProcessorCount / 4, 2, 4);
+
+    /// <summary>How long a decode waits for a plug-in slot before it gives up (no picture this time).</summary>
+    internal static TimeSpan DecodeSlotWait { get; set; } = TimeSpan.FromSeconds(60);
+
+    internal static NativeWorkGate DecodeGate { get; } = new("codec", MaxConcurrentDecodes);
+
     public CodecProviderInfo Info { get; }
 
     private NativeCodecProvider(nint module, nint instance, CodecProviderInfo info,
@@ -141,6 +154,8 @@ internal sealed class NativeCodecProvider : ICodecSurfaceProvider, IDisposable
         return await Task.Run(() =>
         {
             token.ThrowIfCancellationRequested(); ThrowIfDisposed();
+            using var slot = DecodeGate.TryEnter(0, DecodeSlotWait, token);
+            if (slot is null) return null;
             using var utf8 = Utf8(path);
             var status = decode(_instance, utf8.Pointer, checked((uint)Math.Max(0, longestSide)), out var native);
             if (native.Data == 0) return null;
@@ -171,6 +186,8 @@ internal sealed class NativeCodecProvider : ICodecSurfaceProvider, IDisposable
         return await Task.Run(() =>
         {
             token.ThrowIfCancellationRequested(); ThrowIfDisposed();
+            using var slot = DecodeGate.TryEnter(0, DecodeSlotWait, token);
+            if (slot is null) return null;
             using var utf8 = Utf8(path);
             var status = decode(_instance, utf8.Pointer, checked((uint)Math.Max(0, longestSide)), out var native);
             if (native.Data == 0) return null;

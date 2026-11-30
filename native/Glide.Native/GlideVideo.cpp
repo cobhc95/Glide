@@ -34,21 +34,20 @@ namespace
     template <typename T> void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
     std::mutex g_startupGate;
-    int g_startupCount = 0;
+    bool g_started = false;
 
+    // 5.2.5 (GitHub issue #7): Media Foundation is started once and stays started for the process. It used to be shut down when
+    // the last video closed (and around every decoder query), while Media Foundation's own work-queue threads could still be
+    // finishing callbacks of the engine that was just shut down: a fault on a thread Glide does not own.
     bool AcquireMediaFoundation()
     {
         std::lock_guard lock(g_startupGate);
-        if (g_startupCount == 0 && FAILED(MFStartup(MF_VERSION, MFSTARTUP_FULL))) return false;
-        ++g_startupCount;
+        if (!g_started && FAILED(MFStartup(MF_VERSION, MFSTARTUP_FULL))) return false;
+        g_started = true;
         return true;
     }
 
-    void ReleaseMediaFoundation()
-    {
-        std::lock_guard lock(g_startupGate);
-        if (g_startupCount > 0 && --g_startupCount == 0) MFShutdown();
-    }
+    void ReleaseMediaFoundation() {}
 
     // Minimal read-only IStream over a file handle opened with full sharing.
     class SharedFileStream final : public IStream
@@ -218,7 +217,7 @@ namespace
     struct ComScope
     {
         HRESULT hr;
-        ComScope() : hr(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
+        ComScope() : hr(GlideCoInitializeMta()) {}
         ~ComScope() { if (SUCCEEDED(hr)) CoUninitialize(); }
     };
 }

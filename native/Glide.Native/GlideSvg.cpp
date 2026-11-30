@@ -15,6 +15,7 @@
 #include <d2d1svg.h>
 #include <shlwapi.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -43,10 +44,25 @@ void SafeRelease(T*& pointer)
 
 static int GlideRenderSvgBufferUnguarded(const std::uint8_t* data, std::uint32_t size, float intrinsicWidth, float intrinsicHeight, std::uint32_t maxLongestSide, SvgDecodedImage* image);
 
+// 5.2.5 (GitHub issue #7): a fault inside Direct2D's SVG engine or the WARP rasteriser that the guard caught leaves their shared
+// state (locks, rasteriser threads, JIT-compiled code) unknown; using them again could fault on a thread nothing guards. After one
+// such fault the Direct2D route is not used again this session (the managed caller draws with Svg.Skia instead).
+static std::atomic<bool> g_svgEngineFaulted{ false };
+
 // 5.2.4: runs under the fault guard (GlideGuard.h).
 extern "C" __declspec(dllexport) int __cdecl GlideRenderSvgBuffer(const std::uint8_t* data, std::uint32_t size, float intrinsicWidth, float intrinsicHeight, std::uint32_t maxLongestSide, SvgDecodedImage* image)
 {
-    return GLIDE_GUARDED(0, GlideRenderSvgBufferUnguarded(data, size, intrinsicWidth, intrinsicHeight, maxLongestSide, image));
+    if (g_svgEngineFaulted.load())
+    {
+        if (image) *image = {};
+        return 0;
+    }
+    constexpr int kFaulted = -1;
+    const int status = GLIDE_GUARDED(kFaulted, GlideRenderSvgBufferUnguarded(data, size, intrinsicWidth, intrinsicHeight, maxLongestSide, image));
+    if (status != kFaulted) return status;
+    g_svgEngineFaulted.store(true);
+    if (image) *image = {};
+    return 0;
 }
 
 static int GlideRenderSvgBufferUnguarded(const std::uint8_t* data, std::uint32_t size, float intrinsicWidth, float intrinsicHeight, std::uint32_t maxLongestSide, SvgDecodedImage* image)
@@ -60,7 +76,7 @@ static int GlideRenderSvgBufferUnguarded(const std::uint8_t* data, std::uint32_t
     const auto targetWidth = static_cast<std::uint32_t>(std::clamp(std::floor(intrinsicWidth * ratio + 0.5), 1.0, 4096.0));
     const auto targetHeight = static_cast<std::uint32_t>(std::clamp(std::floor(intrinsicHeight * ratio + 0.5), 1.0, 4096.0));
 
-    const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT comResult = GlideCoInitializeMta();
     const bool uninitialize = SUCCEEDED(comResult); // RPC_E_CHANGED_MODE: the thread already has an apartment, use it as it is
 
     IStream* stream = SHCreateMemStream(data, size);
