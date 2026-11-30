@@ -68,6 +68,7 @@ public static partial class DecodeCrashGuard
     private static readonly ConcurrentDictionary<string, Entry> Entries = new(StringComparer.OrdinalIgnoreCase);
     private static readonly SemaphoreSlim SuspectGate = new(1, 1);
     private static string? _root;
+    private static string? _versionTag;
     private static string? _journalPath;
     private static MemoryMappedFile? _map;
     private static MemoryMappedViewAccessor? _view;
@@ -115,6 +116,7 @@ public static partial class DecodeCrashGuard
                 if (report is { } ended)
                     AppendCrashLog(root, ended.WhileDecoding ? "previous_session_ended_while_decoding" : "previous_session_ended_unexpectedly", versionTag, ended.Text);
                 OpenJournal(root);
+                _versionTag = versionTag;
                 Volatile.Write(ref _root, root);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
@@ -137,6 +139,11 @@ public static partial class DecodeCrashGuard
             }
             catch { /* the journal is evidence only */ }
             _base = null; // new writers see no journal from here on
+            // 5.2.6: a full fence between clearing the base and reading the writer count. The writers do the mirror image
+            // (Interlocked.Increment of the count, a full fence, then read _base); without a fence here the store of null could become
+            // visible only after the count was read, so a writer that still saw the old base could be writing while the count read 0,
+            // and the view was unmapped under it (an access violation at exit).
+            Interlocked.MemoryBarrier();
             var spin = new SpinWait();
             var waitUntil = Environment.TickCount64 + 200;
             while (Volatile.Read(ref _journalWriters) != 0 && Environment.TickCount64 < waitUntil) spin.SpinOnce();
@@ -637,6 +644,17 @@ public static partial class DecodeCrashGuard
     {
         TakeNativeFault();
         return GlideGuardSelfTest(kind) == 0 ? TakeNativeFault() ?? "fault without a record" : null;
+    }
+
+    /// <summary>
+    /// 5.2.6: one diagnostic line in crash.log (the PDF engine leaked a load it could not confirm ended, ...). Written only while the
+    /// guard is active (after <see cref="Initialize"/>, before <see cref="Shutdown"/>), so tests and helper processes write nothing.
+    /// </summary>
+    public static void AppendDiagnosticLine(string kind, string detail)
+    {
+        var root = Volatile.Read(ref _root);
+        if (root is null) return;
+        AppendCrashLog(root, kind, _versionTag, detail);
     }
 
     private static void AppendCrashLog(string root, string kind, string? versionTag, string detail)

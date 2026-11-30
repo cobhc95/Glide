@@ -91,15 +91,15 @@ public sealed class DefaultViewerClaimTests
 
     // Source-text contract kept: the installer is Inno Setup Pascal and cannot run headlessly here.
     [Fact]
-    public void Installer_registers_only_for_the_ticked_task_and_opens_default_apps_only_when_interactive()
+    public void Installer_registers_only_for_the_ticked_task_and_never_opens_default_apps()
     {
         var iss = File.ReadAllText(Path.Combine(RepositoryRoot(), "installer", "Glide.iss"));
         Assert.Contains("Name: \"integrate\"", iss);
         Assert.DoesNotContain("Flags: unchecked", iss.Split("[Tasks]")[1].Split("[Files]")[0]);
         Assert.Contains("if WizardIsTaskSelected('integrate') then", iss);
-        Assert.Contains("if not WizardSilent then", iss);
-        Assert.Contains("ms-settings:defaultapps?registeredAppMachine=Glide", iss);
-        Assert.Contains("ShellExecAsOriginalUser", iss);
+        Assert.Contains("RegisterGlideAssociations;", iss);
+        // 5.2.6 (issue #8): Setup never opens Windows' Default apps page (Settings has a button for it).
+        Assert.DoesNotContain("ms-settings:defaultapps", iss);
     }
 
     [Fact]

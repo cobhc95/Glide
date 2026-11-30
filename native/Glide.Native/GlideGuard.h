@@ -66,6 +66,38 @@ struct GlideHelperThreads
     GlideHelperThreads& operator=(const GlideHelperThreads&) = delete;
 };
 
+// 5.2.6 (GitHub issue #7): the fault a guard caught, as GlideTakeNativeFault reports it. A fault caught on the PDF engine thread
+// (GlidePdf.cpp) is handed to the worker thread whose render it was, so the managed crash guard sees it on that worker.
+struct GlideFault
+{
+    std::uint32_t code = 0;
+    std::uint64_t address = 0;
+    std::uint64_t offset = 0;
+    wchar_t module[64] = {};
+};
+GlideFault GlideGuardTakeThreadFault();              // this thread's last caught fault (cleared)
+void GlideGuardPutThreadFault(const GlideFault& fault); // makes `fault` this thread's last caught fault
+bool GlideGuardSurvivable(unsigned long code);       // the exception codes a guard recovers from
+
+// 5.2.6: crash capture services (GlideCrashCapture.cpp). Both are safe to call before the capture is installed (they do nothing).
+// Called from an __except filter of a guard that is about to recover from a fault inside the PDF engine or WARP: writes one crash.log
+// line naming the faulting module (or "no module" and the address) and a minidump, once per process. The process is NOT ended.
+void GlideReportRecoveredFault(const char* kind, EXCEPTION_POINTERS* pointers);
+
+// 5.2.6: what the PDF engine is doing (GlidePdf.cpp), for every crash line. Plain atomic reads: safe while crashing.
+struct GlidePdfCrashState
+{
+    int mode;          // 0 shared, 1 perrender, 2 stream, 3 off
+    int faulted;       // 1 once a fault inside the engine was caught (the engine is off for the session)
+    int stuck;         // 1 once a draw ran past the stuck limit (no more work is sent to the shared engine)
+    int stuckLoads;    // loads / renders leaked because the engine never confirmed they ended
+    int engineReady;   // 1 when the long-lived engine (WARP device, Direct2D, renderer) exists
+    int drawing;       // 1 while the engine thread draws a page
+    unsigned drawingMs; // how long the current draw has run
+    int queued;        // renders waiting for the engine thread
+};
+void GlidePdfReadCrashState(GlidePdfCrashState* state);
+
 // Runs the expression under the guard and returns its int result, or `failure` after a fault.
 #define GLIDE_GUARDED(failure, ...) \
     ([&]() -> int { auto glideGuardedBody = [&]() -> int { return (__VA_ARGS__); }; return GlideGuarded(glideGuardedBody, (failure)); }())

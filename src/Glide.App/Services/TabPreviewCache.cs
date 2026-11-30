@@ -141,6 +141,9 @@ internal sealed class TabPreviewCache : IDisposable
     private static Bitmap? Produce(string path, int maxWidth, int maxHeight)
     {
         if (ProducerOverrideForTests is { } fake) return fake(path, maxWidth, maxHeight);
+        // 5.2.6 (GitHub issue #7): a PDF never goes to the Shell (its handler may run inside Glide's process); Glide's own PDF engine
+        // draws it under its limits, and the disk cache usually has it from the Explorer tab already.
+        if (PdfPageRenderer.IsPdfPath(path)) return ThumbnailDecode.DecodeToWidth(path, maxWidth);
         // Guarded (5.2.2, GitHub issue #6): a Shell call that hangs on one file ends at the time limit, is remembered, and never holds this lane for good.
         if (NativeImageDecoder.TryDecodeShellCachedBoundedGuarded(path, maxWidth, maxHeight, out var cached)) return cached;
         var info = new FileInfo(path);

@@ -93,6 +93,12 @@ internal readonly record struct ThumbnailRequest(string Path, long SizeBytes, lo
 /// its picture instead of decoding the file a second time.
 /// </para>
 /// </summary>
+/// <summary>
+/// 5.2.6 (GitHub issue #7): thrown by a thumbnail decode whose engine was busy (the PDF engine still drawing another page): no picture this
+/// time, but the file is not remembered as failed, so the tile is decoded again the next time it is shown.
+/// </summary>
+internal sealed class ThumbnailRetryLaterException(string message) : Exception(message);
+
 internal sealed class ThumbnailScheduler
 {
     internal const int MaxRememberedFailures = 8192;
@@ -424,7 +430,7 @@ internal sealed class ThumbnailScheduler
     /// picture). When the decode never ran (<paramref name="ran"/> false: its request was cancelled first, or the lane failed), the live
     /// waiting requests are queued to decode the file themselves.
     /// </summary>
-    private void EndDecodeWork(Job job, Bitmap? picture, bool ran = true)
+    private void EndDecodeWork(Job job, Bitmap? picture, bool ran = true, bool rememberFailure = true)
     {
         List<Job>? waiters;
         lock (_gate)
@@ -447,7 +453,7 @@ internal sealed class ThumbnailScheduler
             Bitmap? copy = null;
             var copyFailed = false;
             try { copy = picture is null ? null : ThumbnailMemoryCache.Copy(picture); } catch { copyFailed = true; }
-            if (copy is null && !copyFailed) Remember(waiter.Request.Key);
+            if (copy is null && !copyFailed && rememberFailure) Remember(waiter.Request.Key); // 5.2.6: not after "engine busy"
             waiter.Timing.Source = ThumbnailSource.Decoded;
             Finish(waiter, copy, copy is null ? "failed" : "decoded");
         }
@@ -787,6 +793,7 @@ internal sealed class ThumbnailScheduler
             }
             var request = job.Request;
             var engineWait = new NativeWaitClock();
+            var retryLater = false;
             var work = Task.Run(() =>
             {
                 using var waitScope = NativeWaitClock.Use(engineWait); // engine slot waits are not counted against the time limit
@@ -798,6 +805,8 @@ internal sealed class ThumbnailScheduler
                     timing.DecodeEndedAt = Stopwatch.GetTimestamp();
                     return bitmap;
                 }
+                // 5.2.6 (issue #7): the engine was busy, nothing is wrong with the file: no picture now, and it is not remembered as failed.
+                catch (ThumbnailRetryLaterException) { Volatile.Write(ref retryLater, true); return null; }
                 catch { return null; } // an undecodable file is a glyph, never an error
             });
             if (await WaitForDecodeAsync(work, engineWait).ConfigureAwait(false))
@@ -805,8 +814,9 @@ internal sealed class ThumbnailScheduler
                 result = await work.ConfigureAwait(false);
                 finished = true;
                 workEnded = true;
-                if (result is null) Remember(request.Key);
-                EndDecodeWork(job, result); // identical requests that waited get a copy first
+                var failedForGood = result is null && !Volatile.Read(ref retryLater);
+                if (failedForGood) Remember(request.Key);
+                EndDecodeWork(job, result, rememberFailure: failedForGood || result is not null); // identical requests that waited get a copy first
                 ReleaseLane();
                 if (job.Token.IsCancellationRequested) { result?.Dispose(); result = null; Finish(job, null, "cancelled", cancelledJob: true); }
                 else Finish(job, result, result is null ? "failed" : "decoded");

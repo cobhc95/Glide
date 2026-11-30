@@ -86,13 +86,7 @@ namespace
 {
 constexpr unsigned long kCppException = 0xE06D7363UL; // a C++ exception that left the decoder
 
-struct Fault
-{
-    std::uint32_t code = 0;
-    std::uint64_t address = 0;
-    std::uint64_t offset = 0;
-    wchar_t module[64] = {};
-};
+using Fault = GlideFault;
 
 thread_local Fault t_fault;
 
@@ -123,6 +117,17 @@ bool Survivable(unsigned long code)
     }
 }
 } // namespace
+
+bool GlideGuardSurvivable(unsigned long code) { return Survivable(code); }
+
+GlideFault GlideGuardTakeThreadFault()
+{
+    const GlideFault fault = t_fault;
+    t_fault = {};
+    return fault;
+}
+
+void GlideGuardPutThreadFault(const GlideFault& fault) { t_fault = fault; }
 
 int GlideGuardFilter(unsigned long code, EXCEPTION_POINTERS* pointers)
 {

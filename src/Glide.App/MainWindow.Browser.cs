@@ -180,6 +180,7 @@ public partial class MainWindow
         var token = _browserThumbnailCts.Token;
         var generation = Interlocked.Increment(ref _browserGeneration);
         Volatile.Write(ref _browserPrefetchedUpTo, -1);
+        _browserPdfPrefetched.Clear();
         var activeTabId = (_workspace.Active as BrowserTabState)?.Id ?? Guid.Empty;
         CancelAllBrowserRealizations();
         var sameFolder = string.Equals(_explorerLoadedFolder, folder, StringComparison.OrdinalIgnoreCase);
@@ -874,11 +875,15 @@ public partial class MainWindow
     /// </summary>
     private void PrefetchExplorerThumbnails(int preparedIndex)
     {
+        // 5.2.6 (issue #7): thumbnails are being made: make sure the native crash capture is still the process's unhandled-exception
+        // filter (cheap, at most every 2 s; crash.log notes it once if something had replaced it).
+        NativeProcessSupport.ReassertCrashCapture();
         var wholeFolder = _settings.ThumbnailPrepareFolder && _browserThumbnails.MemoryCache is not null;
         if (ThumbnailDiskCache.Current is null && !wholeFolder) return;
         var mode = _browserViewMode;
         if (!ExplorerViewModes.IsIconMode(mode) && mode != ExplorerViewModes.Small) return;
         var entries = _browserEntries;
+        if (wholeFolder) PrefetchNearbyPdfs(entries, preparedIndex, Math.Max(16, ExplorerViewModes.PreviewSize(mode).Width));
         var last = wholeFolder
             ? Math.Min(entries.Count - 1, (ThumbnailDiskCache.Current is null ? ExplorerPrepareFolderMaxWithoutDiskCache : ExplorerPrepareFolderMax) - 1)
             : Math.Min(entries.Count - 1, preparedIndex + Math.Max(1, ExplorerColumnCount()) * ExplorerPrefetchRows);
@@ -892,6 +897,23 @@ public partial class MainWindow
         {
             var entry = entries[i];
             if (entry.IsDirectory || !entry.IsImage || !CanUseBrowserThumbnailDecoder(entry.Path)) continue;
+            // 5.2.6: the whole-folder preparation leaves PDFs to the near-viewport prefetch below (a folder of 100 PDFs no longer queues
+            // 100 PDF renders at once).
+            if (ExplorerPdfBurstPolicy.DeferToViewport(entry.Path, wholeFolder)) continue;
+            _ = PrefetchExplorerThumbnailAsync(entry, width, i, token);
+        }
+    }
+
+    /// <summary>5.2.6 (issue #7): PDFs within <see cref="ExplorerPdfBurstPolicy.NearRows"/> rows past a prepared tile, each queued once per listing.</summary>
+    private void PrefetchNearbyPdfs(ExplorerEntryList entries, int preparedIndex, int width)
+    {
+        var (first, last) = ExplorerPdfBurstPolicy.NearWindow(preparedIndex, ExplorerColumnCount(), entries.Count);
+        var token = _browserThumbnailCts?.Token ?? CancellationToken.None;
+        for (var i = first; i <= last; i++)
+        {
+            var entry = entries[i];
+            if (entry.IsDirectory || !PdfPageRenderer.IsPdfPath(entry.Path) || !CanUseBrowserThumbnailDecoder(entry.Path)) continue;
+            if (!_browserPdfPrefetched.Add($"{entry.Path}|{entry.Size}|{entry.Modified.Ticks}|{width}")) continue;
             _ = PrefetchExplorerThumbnailAsync(entry, width, i, token);
         }
     }
@@ -900,6 +922,8 @@ public partial class MainWindow
     {
         try
         {
+            // 5.2.6: a PDF still being written is not drawn half-written (ExplorerPdfBurstPolicy).
+            if (!await ExplorerPdfBurstPolicy.WaitUntilSettledAsync(entry.Path, entry.Size, entry.Modified, token).ConfigureAwait(false)) return;
             var bitmap = await _browserThumbnails.RunAsync(
                 new ThumbnailRequest(entry.Path, entry.Size, entry.Modified.Ticks, width, order), ThumbnailPriority.Prefetch, token).ConfigureAwait(false);
             bitmap?.Dispose(); // the decode already stored it in the disk cache
@@ -918,6 +942,9 @@ public partial class MainWindow
         var path = entry.Path;
         try
         {
+            // 5.2.6 (issue #7): a PDF written in the last 2 s (a batch being copied in) waits until it settled; one that changed
+            // meanwhile is left to the refresh the folder watcher brings, so the PDF engine never draws a half-written file.
+            if (!await ExplorerPdfBurstPolicy.WaitUntilSettledAsync(path, entry.Size, entry.Modified, token).ConfigureAwait(false)) return;
             // Thumbnail work is deliberately independent from the foreground image pipeline: opening
             // a browser tab must never steal the decode generation or cancel an image-view request.
             // The scheduler starts visible tiles first, cheapest format / size first, gives up on a file that takes too long
@@ -1176,6 +1203,7 @@ public partial class MainWindow
         if (mode == _browserViewMode) return;
         _browserViewMode = mode;
         Volatile.Write(ref _browserPrefetchedUpTo, -1); // look-ahead tiles are a different width in the new view
+        _browserPdfPrefetched.Clear();
         // Retire the complete old visual generation before changing geometry. Reusing a measured
         // ItemsRepeater tree across view modes was the source of overlapping/"melted" icons.
         _explorerRefreshTask = ApplyExplorerViewAsync();

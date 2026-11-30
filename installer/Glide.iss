@@ -80,6 +80,15 @@ Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\Glide.e
 ; Remove the pre-4.2.7 "Glide Image Viewer" application identity if an earlier version registered it.
 Root: HKLM; Subkey: "Software\RegisteredApplications"; ValueType: none; ValueName: "Glide Image Viewer"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "Software\Glide Image Viewer"; Flags: deletekey
+; 5.2.6 (GitHub issue #7): Windows Error Reporting keeps a minidump of a Glide crash in the user's own crash-dumps folder, also for a
+; crash no handler inside Glide can see (a fail-fast: /GS, Control Flow Guard, heap corruption, a runtime FailFast). LocalDumps is
+; read from HKLM only (Microsoft documents no per-user key), which Setup can write because it runs elevated (PrivilegesRequired=admin).
+; WerFault expands %LOCALAPPDATA% for the user whose Glide crashed. WER's dumps go to their own "wer" sub-folder, where WER keeps
+; at most 3 (DumpCount counts the folder's files); Glide prunes only its own glide-*.dmp in crash-dumps. DumpType 1 = minidump.
+; Removed on uninstall.
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\Glide.exe"; ValueType: expandsz; ValueName: "DumpFolder"; ValueData: "%LOCALAPPDATA%\Glide\crash-dumps\wer"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\Glide.exe"; ValueType: dword; ValueName: "DumpCount"; ValueData: "3"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\Glide.exe"; ValueType: dword; ValueName: "DumpType"; ValueData: "1"; Flags: uninsdeletekey
 
 [Run]
 ; runasoriginaluser: the "Launch Glide" checkbox must not start the viewer with Setup's elevated token.
@@ -269,19 +278,6 @@ begin
     Exec(ExePath, '--register-file-associations', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
-procedure OpenDefaultAppsForGlide;
-var
-  ErrorCode: Integer;
-begin
-  { Windows does not let any app make itself the default for types another app owns (the protected
-    UserChoice). Glide already became the default for formats nothing else opens; for the rest, show the
-    user Windows' own Default apps page for Glide, where one "Set default" press does it. Opened as the
-    original (non-elevated) user, since Settings belongs to that session. Falls back to the general page. }
-  if not ShellExecAsOriginalUser('open', 'ms-settings:defaultapps?registeredAppMachine=Glide', '', '',
-    SW_SHOWNORMAL, ewNoWait, ErrorCode) then
-    ShellExecAsOriginalUser('open', 'ms-settings:defaultapps', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
-end;
-
 procedure UnregisterGlideAssociations;
 var
   ResultCode: Integer;
@@ -351,8 +347,9 @@ begin
       { --register-file-associations: Open With for every recognised format, plus Glide as the default
         viewer for formats no other app handles (recorded, so uninstall removes exactly those). }
       RegisterGlideAssociations;
-      if not WizardSilent then
-        OpenDefaultAppsForGlide;
+      { 5.2.6 (GitHub issue #8): Windows' Default apps page is no longer opened. It opened on every update, also when
+        Glide already was the default; Glide claims the formats no other app opens itself, and Settings > Windows & developer
+        has "Make Glide the default viewer" for the rest. }
     end;
     if WizardIsTaskSelected('thumbnails') then
       RegisterGlideThumbnails

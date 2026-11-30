@@ -261,9 +261,14 @@ public sealed class NativeEngineLimitsTests : IDisposable
             File.SetLastWriteTimeUtc(dump, DateTime.UtcNow.AddMinutes(i));
         }
         File.WriteAllText(Path.Combine(folder, "notes.txt"), "kept");
+        // 5.2.6: a dump Windows Error Reporting wrote (older setups pointed it here) is WER's to count, never Glide's to prune.
+        var wer = Path.Combine(folder, "Glide.exe.1234.dmp");
+        File.WriteAllText(wer, "x");
+        File.SetLastWriteTimeUtc(wer, DateTime.UtcNow.AddMinutes(-10));
 
         Assert.Equal(3, NativeProcessSupport.PruneDumps(folder, NativeProcessSupport.MaxDumps - 1));
-        Assert.Equal(new[] { "glide-3.dmp", "glide-4.dmp" }, Directory.GetFiles(folder, "*.dmp").Select(Path.GetFileName).OrderBy(n => n));
+        Assert.Equal(new[] { "glide-3.dmp", "glide-4.dmp" }, Directory.GetFiles(folder, NativeProcessSupport.OwnDumpPattern).Select(Path.GetFileName).OrderBy(n => n));
+        Assert.True(File.Exists(wer));
         Assert.True(File.Exists(Path.Combine(folder, "notes.txt")));
     }
 }

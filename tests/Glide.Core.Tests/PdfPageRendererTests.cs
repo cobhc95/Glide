@@ -202,7 +202,7 @@ public sealed class PdfPageRendererTests : IDisposable
     // ---------------------------------------------------------------- damaged and protected files
 
     [Fact]
-    public async Task A_damaged_pdf_is_not_displayed_and_the_shell_preview_stays_the_fallback()
+    public async Task A_damaged_pdf_is_not_displayed_and_never_reaches_the_shell()
     {
         var path = _dir.Combine("damaged.pdf");
         File.WriteAllBytes(path, Encoding.ASCII.GetBytes("%PDF-1.4\n% not a real document\n" + new string('x', 400)));
@@ -214,17 +214,19 @@ public sealed class PdfPageRendererTests : IDisposable
             Assert.NotEqual(PdfRenderStatus.Ok, PdfPageRenderer.TryRenderPage(path, 0, 0, 0, out var none));
             Assert.Null(none);
             Assert.False(PdfPageRenderer.TryProbeDimensions(path, out _));
-            // The normal "can't display this file" state: the decode throws once the Shell has nothing either.
-            using var stream = File.OpenRead(path);
-            Assert.ThrowsAny<Exception>(() => backend.DecodeFull(stream, path));
-            Assert.True(shellCalls > 0, "the Shell preview is the fallback when the built-in renderer cannot draw the file");
-
-            // ... and a picture from the Shell is shown when it has one.
+            // The normal "can't display this file" state at once. 5.2.6 (GitHub issue #7): the Shell is never asked about a PDF, even
+            // when it would have a picture (its PDF handler is third-party code that may run inside Glide's process).
             NativeImageDecoder.ShellDecodeOverrideForTests = (_, _, _) =>
-                new WriteableBitmap(new PixelSize(8, 8), new Vector(96, 96), Avalonia.Platform.PixelFormat.Bgra8888, Avalonia.Platform.AlphaFormat.Premul);
+            {
+                Interlocked.Increment(ref shellCalls);
+                return new WriteableBitmap(new PixelSize(8, 8), new Vector(96, 96), Avalonia.Platform.PixelFormat.Bgra8888, Avalonia.Platform.AlphaFormat.Premul);
+            };
+            using var stream = File.OpenRead(path);
+            var full = Assert.ThrowsAny<Exception>(() => backend.DecodeFull(stream, path));
+            Assert.IsType<InvalidDataException>(full);
             stream.Position = 0;
-            using var viaShell = backend.DecodeFull(stream, path);
-            Assert.Equal(new PixelSize(8, 8), viaShell.PixelSize);
+            Assert.ThrowsAny<Exception>(() => backend.DecodePreview(stream, new ImageDimensions(100, 100), 64, Avalonia.Media.Imaging.BitmapInterpolationMode.LowQuality, path));
+            Assert.Equal(0, Volatile.Read(ref shellCalls));
             return Task.CompletedTask;
         });
     }

@@ -134,6 +134,8 @@ public partial class MainWindow : Window
         MemoryCache = new ThumbnailMemoryCache(256L * 1024 * 1024),
     };
     private int _browserPrefetchedUpTo = -1;
+    // 5.2.6 (issue #7): PDFs already queued by the near-viewport prefetch of the shown listing (ExplorerPdfBurstPolicy); UI thread.
+    private readonly HashSet<string> _browserPdfPrefetched = new(StringComparer.OrdinalIgnoreCase);
     // TODO(perf): a trivial shared thumbnail MemoryCache could reuse decoded bitmaps across folder
     // revisits. Deliberately not re-architecting virtualization here (too risky); ItemsRepeater
     // realization stays the single owner of per-tile CTS/bitmap lifetime.

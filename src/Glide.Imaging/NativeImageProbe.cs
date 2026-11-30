@@ -12,6 +12,9 @@ public static partial class NativeImageProbe
     {
         info = default;
         if (!OperatingSystem.IsWindows()) return false;
+        // 5.2.6 (GitHub issue #7): a PDF is never handed to the Windows codecs (WIC loads any PDF codec installed on the PC into
+        // Glide's process). Every caller (Explorer tile info, frame counts, the start-up preloader, the loader's size probe) is covered.
+        if (PdfPageRenderer.IsPdfPath(path)) return false;
         try
         {
             using var crashGuard = DecodeCrashGuard.Enter(path, "probe");

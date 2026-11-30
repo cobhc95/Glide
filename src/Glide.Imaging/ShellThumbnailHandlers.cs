@@ -19,6 +19,17 @@ public static class ShellThumbnailHandlers
     /// <summary>Test seam: replaces the registry lookup (extension with its dot, to the handler CLSID or null).</summary>
     internal static Func<string, string?>? HandlerReaderForTests { get; set; }
 
+    /// <summary>
+    /// 5.2.6 (GitHub issue #7): whether Glide may ask the Windows Shell (<c>IShellItemImageFactory</c>: thumbnail handlers, the
+    /// thumbnail cache) about this file. Never for a PDF. The Shell answers a PDF with the PC's PDF thumbnail handler (Adobe Acrobat,
+    /// Foxit, PDF-XChange, Edge, ...), and the thumbnail cache runs a handler inside the calling process when the handler opted out
+    /// of process isolation, only supports file or item initialisation, or is a legacy <c>IExtractImage</c> extractor: somebody
+    /// else's code in Glide's process, a classic source of a crash "in no module". Glide draws PDFs itself (<see cref="PdfPageRenderer"/>);
+    /// when that fails a tile keeps its PDF glyph and the viewer shows "can't display".
+    /// </summary>
+    public static bool ShellAllowed(string? path) =>
+        !string.IsNullOrWhiteSpace(path) && !path.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>True when the file's effective thumbnail handler is Glide's own provider.</summary>
     public static bool IsGlideProvider(string path)
     {

@@ -41,9 +41,13 @@ public sealed class ShellPreviewGuardTests : IDisposable
         TempDir.TryDelete(_dir);
     }
 
+    /// <summary>
+    /// A file only the Windows Shell can draw. The issue was a PDF; since 5.2.6 (GitHub issue #7) a PDF never reaches the Shell at all
+    /// (<see cref="ShellThumbnailHandlers.ShellAllowed"/>), so the guard is exercised with an EPS file of the same content.
+    /// </summary>
     private string WritePdf(string name, int extraBytes = 0)
     {
-        var path = Path.Combine(_dir, name);
+        var path = Path.Combine(_dir, Path.ChangeExtension(name, ".eps"));
         File.WriteAllBytes(path, System.Text.Encoding.ASCII.GetBytes("%PDF-1.4\n% not a real document\n" + new string('x', extraBytes)));
         return path;
     }
@@ -161,7 +165,7 @@ public sealed class ShellPreviewGuardTests : IDisposable
         var calls = 0;
         NativeImageDecoder.ShellDecodeOverrideForTests = (_, _, _) => { Interlocked.Increment(ref calls); return SmallBitmap(); };
 
-        ShellThumbnailHandlers.HandlerReaderForTests = ext => ext == ".pdf" ? WindowsThumbnailRegistration.ProviderClsid : null;
+        ShellThumbnailHandlers.HandlerReaderForTests = ext => ext == ".eps" ? WindowsThumbnailRegistration.ProviderClsid : null;
         Assert.True(ShellThumbnailHandlers.IsGlideProvider(pdf));
         var ours = await Task.Run(() => NativeImageDecoder.TryDecodeShellPreview(pdf, 4096, out _));
         Assert.False(ours);
@@ -177,6 +181,25 @@ public sealed class ShellPreviewGuardTests : IDisposable
         // No handler at all: the Shell is asked too (it answers with a generic failure, which the guard bounds).
         ShellThumbnailHandlers.HandlerReaderForTests = _ => null;
         Assert.False(ShellThumbnailHandlers.IsGlideProvider(pdf));
+    }
+
+    [Fact]
+    public async Task A_pdf_is_never_asked_through_the_shell_on_any_route()
+    {
+        // 5.2.6 (GitHub issue #7): a PDF's Shell handler is the PC's PDF handler (Acrobat, Foxit, ...), which may run inside Glide.
+        var pdf = Path.Combine(_dir, "never.pdf");
+        File.WriteAllBytes(pdf, System.Text.Encoding.ASCII.GetBytes("%PDF-1.4\n% not a real document\n"));
+        var calls = 0;
+        NativeImageDecoder.ShellDecodeOverrideForTests = (_, _, _) => { Interlocked.Increment(ref calls); return SmallBitmap(); };
+        ShellThumbnailHandlers.HandlerReaderForTests = _ => "{11111111-2222-3333-4444-555555555555}"; // another application's handler
+
+        Assert.False(ShellThumbnailHandlers.ShellAllowed(pdf));
+        Assert.False(ShellThumbnailHandlers.ShellAllowed(pdf.ToUpperInvariant()));
+        Assert.True(ShellThumbnailHandlers.ShellAllowed(Path.ChangeExtension(pdf, ".eps")));
+        Assert.False(await Task.Run(() => NativeImageDecoder.TryDecodeShellPreview(pdf, 4096, out _)));
+        Assert.False(await Task.Run(() => NativeImageDecoder.TryDecodeShellCachedBoundedGuarded(pdf, 300, 300, out _)));
+        Assert.False(await Task.Run(() => NativeImageDecoder.TryDecodeShellCachedBounded(pdf, 300, 300, out _)));
+        Assert.Equal(0, Volatile.Read(ref calls));
     }
 
     [Fact]

@@ -95,9 +95,11 @@ public sealed class AvaloniaImageDecoderBackend : IImageDecoderBackend, IPathOpt
             if (GlidePerformanceTrace.Enabled) GlidePerformanceTrace.Mark("svg_full_decode_hit", sourcePath);
             return svgFull;
         }
-        // 5.2.2: PDF pages through the PDF engine of Windows (nominal size; any failure other than a password falls through to the
-        // Shell preview below, under its own time limit).
-        if (PdfPageRenderer.IsPdfPath(sourcePath) && TryPdfPage(sourcePath!, 0, 0, out var pdfFull)) return pdfFull!;
+        // 5.2.2: PDF pages through the PDF engine of Windows (nominal size). 5.2.6 (GitHub issue #7): nothing else may draw a PDF: the
+        // decoders below end in the Windows Shell, whose PDF handler is third-party code that may run inside Glide's process (and WIC
+        // would load any PDF codec installed on the PC). A PDF the engine cannot draw is "can't display".
+        if (PdfPageRenderer.IsPdfPath(sourcePath))
+            return TryPdfPage(sourcePath!, 0, 0, out var pdfFull) ? pdfFull! : throw new InvalidDataException(PdfNotDisplayedMessage);
         // Bundled managed decoders for the long tail of simple raster formats (TGA, PCX, PNM/PAM,
         // QOI, HDR, WBMP, XBM, XPM, SGI) that neither Skia nor WIC can be relied on for.
         if (BuiltInRasterDecoder.CanDecode(sourcePath) &&
@@ -181,8 +183,9 @@ public sealed class AvaloniaImageDecoderBackend : IImageDecoderBackend, IPathOpt
         // Vector SVG renders directly at the requested preview resolution.
         if (SvgDecoder.IsSvgPath(sourcePath) && SvgDecoder.TryDecode(sourcePath!, longestSide, out var svgPreview) && svgPreview is not null)
             return svgPreview;
-        // 5.2.2: a PDF page rendered to fit the requested size (see DecodeFull for the failure rules).
-        if (PdfPageRenderer.IsPdfPath(sourcePath) && TryPdfPage(sourcePath!, longestSide, longestSide, out var pdfPreview)) return pdfPreview!;
+        // 5.2.2: a PDF page rendered to fit the requested size (see DecodeFull for the failure rules: 5.2.6, no other route).
+        if (PdfPageRenderer.IsPdfPath(sourcePath))
+            return TryPdfPage(sourcePath!, longestSide, longestSide, out var pdfPreview) ? pdfPreview! : throw new InvalidDataException(PdfNotDisplayedMessage);
         // Bundled managed raster decoders (bounded decode) before falling back to Skia.
         if (BuiltInRasterDecoder.CanDecode(sourcePath) &&
             BuiltInRasterDecoder.TryDecodeBounded(sourcePath!, longestSide, out var builtInPreview) && builtInPreview is not null)
@@ -213,10 +216,13 @@ public sealed class AvaloniaImageDecoderBackend : IImageDecoderBackend, IPathOpt
         }
     }
 
+    /// <summary>5.2.6: the "can't display" of a PDF the Windows PDF engine could not draw (no other route is tried).</summary>
+    internal const string PdfNotDisplayedMessage = "Glide could not draw this PDF with the Windows PDF engine.";
+
     /// <summary>
     /// 5.2.2: one page of a PDF through the Windows PDF engine (the page the viewer shows; <paramref name="boxWidth"/> x
-    /// <paramref name="boxHeight"/> when both are positive, else the nominal size). False = nothing to show from this route (damaged
-    /// file, engine missing, too large, timed out): the caller goes on to the Shell preview. A password-protected document throws,
+    /// <paramref name="boxHeight"/> when both are positive, else the nominal size). False = nothing to show (damaged file, engine
+    /// missing or switched off, too large, timed out): 5.2.6, the caller shows "can't display" (never the Shell preview). A password-protected document throws,
     /// because no other route can open it either. Cancellation of the decode that asked throws <see cref="OperationCanceledException"/>.
     /// </summary>
     private static bool TryPdfPage(string path, int boxWidth, int boxHeight, out Bitmap? bitmap)
@@ -284,7 +290,8 @@ public sealed class AvaloniaImageDecoderBackend : IImageDecoderBackend, IPathOpt
             return null;
         }
         // 5.2.2: a PDF page rendered by the Windows PDF engine to fit the preview box; the full size follows through the refinement.
-        // No picture here (damaged, timed out, engine missing) sends the load on to the stream decode and its Shell fallback.
+        // No picture here (damaged, timed out, engine missing) sends the load on to the stream decode, which reports "can't display"
+        // (5.2.6: a PDF never reaches the Shell).
         if (PdfPageRenderer.IsPdfPath(path))
         {
             if (!TryPdfPage(path, maxWidth, maxHeight, out var pdfBitmap) || pdfBitmap is null) return null;
@@ -509,6 +516,7 @@ public static partial class NativeImageDecoder
     {
         bitmap = null!;
         if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(path)) return false;
+        if (!ShellThumbnailHandlers.ShellAllowed(path)) return false; // 5.2.6: never a PDF (a third-party handler in Glide's process)
         // Glide's own thumbnail provider would answer: it has no decoder the viewer did not already try (GitHub issue #6).
         if (ShellThumbnailHandlers.IsGlideProvider(path)) return false;
         Bitmap? taken = null;
@@ -521,13 +529,17 @@ public static partial class NativeImageDecoder
 
     /// <summary>Unbounded cache-only lookup for hot paths that have their own watchdog (the Explorer thumbnail scheduler).</summary>
     public static bool TryDecodeShellCachedBounded(string path, int maxWidth, int maxHeight, out Bitmap bitmap)
-        => TryDecodeShellCachedBoundedCore(path, maxWidth, maxHeight, out bitmap);
+    {
+        bitmap = null!;
+        return ShellThumbnailHandlers.ShellAllowed(path) && TryDecodeShellCachedBoundedCore(path, maxWidth, maxHeight, out bitmap);
+    }
 
     /// <summary>The cache-only lookup under the same time limit and failure memory as <see cref="TryDecodeShellPreview"/> (viewer first view, tab hover previews).</summary>
     public static bool TryDecodeShellCachedBoundedGuarded(string path, int maxWidth, int maxHeight, out Bitmap bitmap)
     {
         bitmap = null!;
         if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(path)) return false;
+        if (!ShellThumbnailHandlers.ShellAllowed(path)) return false; // 5.2.6: never a PDF
         Bitmap? taken = null;
         var ok = ShellPreviewGuard.TryRun(path, () =>
             ShellDecodeOverrideForTests is { } fake ? fake(path, maxWidth, maxHeight)
@@ -561,10 +573,16 @@ public static partial class NativeImageDecoder
         catch { return false; }
     }
 
+    /// <summary>
+    /// 5.2.6 (GitHub issue #7): true for a path the Windows codecs (WIC) must never see: a PDF. WIC loads every installed codec whose
+    /// pattern matches the file, so a third-party PDF codec would run inside Glide's process. Every WIC entry point here checks it.
+    /// </summary>
+    internal static bool NeverToWic(string? path) => PdfPageRenderer.IsPdfPath(path);
+
     private static unsafe bool TryDecodeBoundedCore(string path, int maxWidth, int maxHeight, bool progressiveColorFirstPreview, out Bitmap bitmap)
     {
         bitmap = null!;
-        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return false;
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(path) || !File.Exists(path) || NeverToWic(path)) return false;
         try
         {
             maxWidth = Math.Clamp(maxWidth, 1, 32768);
@@ -647,7 +665,7 @@ public static partial class NativeImageDecoder
     {
         bitmap = null!;
         status = -1;
-        if (Volatile.Read(ref _decodeIntoAvailable) < 0) return false;
+        if (Volatile.Read(ref _decodeIntoAvailable) < 0 || NeverToWic(path)) return false;
         var target = new SurfaceTarget();
         var handle = GCHandle.Alloc(target);
         status = 0;
@@ -687,7 +705,7 @@ public static partial class NativeImageDecoder
     private static unsafe bool TryDecodeCore(string path, int maxLongestSide, bool shell, out Bitmap bitmap, bool allowDirect = true)
     {
         bitmap = null!;
-        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return false;
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(path) || !File.Exists(path) || NeverToWic(path)) return false;
         // Full-resolution decodes (refinement, quality recovery, full-first frames, full neighbours) go
         // straight into the bitmap: half the peak memory and no full-frame memcpy.
         if (allowDirect && !shell && maxLongestSide <= 0)
@@ -769,11 +787,17 @@ public static partial class NativeImageDecoder
         => TryCreateBitmap(decoded, status, out bitmap);
 
     internal static int RawGlideDecodeImage(string path, uint maxLongestSide, out NativeDecodedImage image)
-        => GlideDecodeImageW(path, maxLongestSide, out image);
+    {
+        if (NeverToWic(path)) { image = default; return 0; }
+        return GlideDecodeImageW(path, maxLongestSide, out image);
+    }
 
     /// <summary>Bounded, orientation-aware, decoder-scaled decode (colour-first progressive level).</summary>
     internal static int RawGlideDecodeImageBounded(string path, uint maxWidth, uint maxHeight, out NativeDecodedImage image)
-        => GlideDecodeImageBoundedExW(path, maxWidth, maxHeight, 1, out image);
+    {
+        if (NeverToWic(path)) { image = default; return 0; }
+        return GlideDecodeImageBoundedExW(path, maxWidth, maxHeight, 1, out image);
+    }
 
     /// <summary>
     /// Explorer tab thumbnails (5.1.7): a JPEG decoded by libjpeg-turbo at the smallest DCT scale (1/2, 1/4, 1/8) whose
@@ -837,7 +861,7 @@ public static partial class NativeImageDecoder
     internal static bool TryDecodeThumbnail(string path, int width, out Bitmap? bitmap)
     {
         bitmap = null;
-        if (width <= 0 || !OperatingSystem.IsWindows()) return false;
+        if (width <= 0 || !OperatingSystem.IsWindows() || NeverToWic(path)) return false;
         try
         {
             var status = GlideDecodeThumbnailW(path, (uint)width, 65535, out var decoded);

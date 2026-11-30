@@ -132,7 +132,9 @@ public sealed class FolderWatchService : IDisposable
     private readonly object _sync = new();
     private readonly Action<string, FolderChangeSet> _onChanges;
     private readonly TimeSpan _debounce;
+    private readonly TimeSpan _minInterval;
     private readonly bool _explorer;
+    private long _lastFlushTicks; // Environment.TickCount64 of the last flush that reported changes (0 = none yet)
     private FileSystemWatcher? _watcher;
     private FolderChangeBatcher _batcher = new();
     private Timer? _timer;
@@ -143,11 +145,29 @@ public sealed class FolderWatchService : IDisposable
     /// Explorer-tab mode: folders and files of every type are reported (not only images), folder creation /
     /// deletion / rename included, and a file counts once it can be opened.
     /// </param>
-    public FolderWatchService(Action<string, FolderChangeSet> onChanges, TimeSpan? debounce = null, bool explorer = false)
+    /// <param name="minInterval">
+    /// 5.2.6 (GitHub issue #7): the least time between two reported flushes. The debounce restarts with every event, so a steady
+    /// stream (a batch of large files copied in one after another) used to report a change after every short pause, and every report
+    /// re-read the folder and re-queued thumbnails. With a minimum interval a burst becomes at most one refresh per interval.
+    /// </param>
+    public FolderWatchService(Action<string, FolderChangeSet> onChanges, TimeSpan? debounce = null, bool explorer = false, TimeSpan? minInterval = null)
     {
         _onChanges = onChanges;
         _debounce = debounce ?? TimeSpan.FromMilliseconds(400);
+        _minInterval = minInterval ?? TimeSpan.Zero;
         _explorer = explorer;
+    }
+
+    /// <summary>
+    /// 5.2.6: when the next flush runs after an event: the debounce, or later if the last reported flush was less than
+    /// <paramref name="minInterval"/> ago. Ticks are milliseconds (<see cref="Environment.TickCount64"/>); 0 = no flush yet.
+    /// </summary>
+    public static TimeSpan NextFlushDelay(TimeSpan debounce, TimeSpan minInterval, long lastFlushTicks, long nowTicks)
+    {
+        if (minInterval <= TimeSpan.Zero || lastFlushTicks == 0) return debounce;
+        var sinceLast = TimeSpan.FromMilliseconds(Math.Max(0, nowTicks - lastFlushTicks));
+        var untilAllowed = minInterval - sinceLast;
+        return untilAllowed > debounce ? untilAllowed : debounce;
     }
 
     public string? Folder { get { lock (_sync) return _folder; } }
@@ -204,7 +224,8 @@ public sealed class FolderWatchService : IDisposable
         lock (_sync)
         {
             if (!ReferenceEquals(batcher, _batcher)) return;
-            _timer?.Change(_debounce, Timeout.InfiniteTimeSpan); // restart debounce window
+            // Restart the debounce window (5.2.6: never sooner than the minimum interval after the last reported flush).
+            _timer?.Change(NextFlushDelay(_debounce, _minInterval, Interlocked.Read(ref _lastFlushTicks), Environment.TickCount64), Timeout.InfiniteTimeSpan);
         }
     }
 
@@ -227,6 +248,7 @@ public sealed class FolderWatchService : IDisposable
         catch { return; }
         if (set.RescanRequired || set.Added.Count > 0 || set.Removed.Count > 0)
         {
+            Interlocked.Exchange(ref _lastFlushTicks, Math.Max(1, Environment.TickCount64));
             try { _onChanges(folder, set); } catch { /* a subscriber threw; it must not stop the watcher */ }
         }
         if (batcher.HasPending) Kick(batcher); // locked / in-progress files: retry later

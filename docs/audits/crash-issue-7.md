@@ -113,3 +113,122 @@ a decode, recent decodes listed and never skipped, the 10 s window).
 
 - `%LOCALAPPDATA%\Glide\crash.log` (a `native_unhandled_exception` line names the module and the thread) and the newest file in
   `%LOCALAPPDATA%\Glide\crash-dumps`.
+
+## 5.2.6: still crashing in 5.2.5, and what changed
+
+### What 5.2.5 showed
+
+The same signature on the reporter's PC with 5.2.5: Explorer tab, Thumbnails view, a folder of ~43-108 PDFs, a CPU spike, then the
+process ends within 1-5 s, also in the background. Event 1000: `0xc0000005`, faulting module "unknown", the fault offset a heap-range
+address (the CPU executed memory that belongs to no loaded module). Not one file; it depends on how many PDFs are thumbnailed at
+once. List / Details views and a `.jpg` filter are fine. Still not reproducible here.
+
+### The suspects and the change for each
+
+| # | Suspect | Change (5.2.6) | Files |
+|---|---|---|---|
+| 1 | **WARP device churn.** Every PDF render created and destroyed its own WARP Direct3D 11 device, Direct2D factory / device / context and `IPdfRendererNative`: ~100 times per folder, 2-3 at once. WARP JIT-compiles its rasteriser into heap memory; a device torn down (or `d3d10warp.dll` unloaded and reloaded) while a rasteriser thread or a deferred job still runs that code executes freed heap: exactly "no module, heap address". The leading suspect | One long-lived engine per process (mode `shared`): the WARP device, Direct2D and the renderer are created once, on one dedicated MTA thread ("Glide PDF engine"), and never destroyed (so `d3d10warp.dll` stays loaded). Every page is drawn by that thread, one at a time; document load and page fetch stay on the PDF workers. Same size, quality and white background. A render that finds the engine busy waits at most 4 s in its queue (and 6 s for the whole call, well inside the managed 8 s limit), then reports "engine busy": the file is not remembered as hanging or failed, the worker is not abandoned, and the thumbnail is decoded again the next time it is shown. A draw that runs longer than 10 s marks the engine stuck for the session (`pdf_engine_stuck` in crash.log once, `pdf_engine=stuck` in every crash line): it gets no more work, and every following PDF is drawn with a device of its own on its worker | `native/Glide.Native/GlidePdf.cpp` (`EngineThread`, `DrawOnEngine`, `EngineStuck`, `DrawPage`), `PdfPageRenderer` (`PdfRenderStatus.EngineBusy`, `EngineStuck`), `ThumbnailScheduler` (`ThumbnailRetryLaterException`) |
+| 2 | **Release order.** Page and document were released after the renderer and the device they had been drawn with | The draw's own objects (target, staging texture, Direct2D bitmap) are released inside the draw; then the page and the document; only then anything engine-level (mode `perrender`: that render's device; mode `shared`: nothing) | `GlidePdf.cpp` (`cleanup:`) |
+| 3 | **A cancelled load released under the engine.** After `Cancel()` a Windows Runtime async object can report `Canceled` while its work still runs; 5.2.5 treated that as the end and released the streams, the document copy and the activation factory | A `Completed` handler is registered on every load (and stream render). After a cancel, only the handler firing confirms the end; otherwise everything the load may touch is leaked on purpose (as a load that never ends) and counted in the stuck-load count. Every leak is counted (5.2.5 missed some), and a rise is written to crash.log (`pdf_load_leaked`) instead of being dropped | `GlidePdf.cpp` (`CompletionSignal`, `WaitForOperation`), `PdfPageRenderer.NoteStuckLoads` |
+| 4 | **A recovered engine fault, then more work in a damaged engine.** The SEH guard recovered and switched the engine off, but silently, and renders in flight could still enter it | The guard's filter switches the engine off first (no new render enters it), then writes `pdf_engine_fault_recovered` (faulting module, or the kind of memory + address) to crash.log: one line, no dump and no waiting (an in-process minidump written from inside the filter, while this thread may hold the loader or heap lock, could deadlock a process that is meant to survive). Requests queued for the engine are failed, and a render that loaded its document meanwhile checks again before drawing. The process is not ended (that would turn a survived fault into a crash) | `GlidePdf.cpp` (`PdfFaultFilter`), `GlideCrashCapture.cpp` (`GlideReportRecoveredFault`) |
+| 5 | **No evidence of the real crash** (crash.log stayed empty) | First-chance vectored handler (first in the chain) for access violations / illegal instructions / `0xC0000409` executing in no loaded image, and DEP faults: a line once, never handles anything, and a dump only for execution in no module or a DEP fault (almost always fatal); faults a guard recovers are only noted once as `first_chance_fault_guarded`, and faults in Glide.exe's own managed code are ignored (NativeAOT turns them into exceptions). The reporter thread starts at install time (a crash during DLL load / unload holds the loader lock, and a thread created then never ran). The faulting thread writes a short line itself through `NtCreateFile` with a path prepared at install (no allocation, no module lookups: "in no module" is decided with `VirtualQuery`, since `GetModuleHandleExW` can take the loader lock), then the reporter writes the details and the dump. Dumps add full memory info, indirectly referenced memory and unloaded modules (still a few hundred KB). The unhandled-exception filter is put back on top when the Explorer tab makes thumbnails (`unhandled_filter_replaced`, once); the chain keeps both the filter that replaced Glide's (called first; it normally chains back to Glide's, which then returns at once) and the one installed before Glide's (called last), so none is dropped and nothing loops. Every native crash line carries the PDF mode, engine state, stuck-load count, whether a page is being drawn and how many wait | `GlideCrashCapture.cpp`, `NativeProcessSupport.ReassertCrashCapture` |
+| 6 | **A fail-fast no handler sees** (`/GS`, CFG, heap corruption, a runtime FailFast) | Setup writes WER LocalDumps for Glide.exe (below) | `installer/Glide.iss` |
+| 7 | `DecodeCrashGuard.Shutdown`: `_base = null`, then a plain read of the writer count (store-load reordering: the journal could be unmapped under a writer at exit) | `Interlocked.MemoryBarrier()` between the two (the writers already had their fence) | `src/Glide.Imaging/DecodeCrashGuard.cs` |
+| 8 | **A thread per render.** `ShellPreviewGuard` started a new short-lived thread for every PDF render (~100 thread starts and exits, each entering and leaving COM around an engine whose own threads were still working) | PDF renders run on a small set of long-lived MTA workers ("Glide PDF worker", the render limit + 2). An abandoned render keeps its worker until the native call returns; when every worker is busy a render gets a fresh thread, so the pool never deadlocks. Shell (STA) calls keep a thread each | `src/Glide.Imaging/LongLivedWorkerPool.cs`, `ShellPreviewGuard.cs` |
+| 9 | **A third-party PDF handler or codec inside Glide** (Adobe, Foxit, PDF-XChange ...), a classic source of exactly this signature | Every path audited (below). Every Shell route refuses PDFs; every WIC entry point refuses PDFs (`NativeImageProbe.TryProbe`, `NativeImageDecoder.NeverToWic` in the bounded / full / direct / thumbnail decodes and the raw benchmark entries); the viewer never falls back to the Shell or WIC for a PDF; the `stream` mode reads the engine's PNG with Microsoft's own WIC decoder only (`GUID_VendorMicrosoft`) | `ShellThumbnailHandlers.ShellAllowed`, `IImageDecoderBackend.cs`, `NativeImageProbe.cs`, `TabPreviewCache.cs`, `ExplorerModel.ProbePixelSize` |
+| 10 | **A burst.** ~100 PDFs moved or copied in: a watcher refresh after every short pause, re-queued thumbnails, the whole-folder preparation queuing every PDF, half-written files handed to the engine | The Explorer folder watcher reports at most once a second (`FolderWatchService` minimum interval); with "Prepare thumbnails for the whole folder" PDFs are prefetched only within 2 rows of a prepared tile, each once per listing; a PDF written in the last 2 s waits until it settled and is skipped if it changed meanwhile (the refresh brings the finished file). Running decodes were already coalesced per file version (5.2.5), and finished ones hit the memory / disk cache, so each version is drawn once. PDF pages are drawn at the tile width (box = tile width x 4 tile widths), never at page size | `FolderWatch.cs`, `MainWindow.ExplorerLiveUpdate.cs`, `Explorer/ExplorerPdfBurstPolicy.cs`, `MainWindow.Browser.cs` |
+| 11 | Which of these it was | Diagnostic switches for the reporter (below) | `src/Glide.Imaging/PdfEngineOptions.cs` |
+
+### Item 9: every path that could put a PDF handler inside Glide's process
+
+| Path | Reached for a PDF before 5.2.6? | Now |
+|---|---|---|
+| Explorer tile decode (`ThumbnailDecode` -> `ThumbnailExtendedDecode.DecodePdf`) | Glide's own engine only; on failure / time-out / engine off the tile keeps its glyph | unchanged (pinned by a test) |
+| Explorer I/O stage: Windows thumbnail cache (`IShellItemImageFactory`, `SIIGBF_INCACHEONLY`) | no (5.2.5) | no, and the native entry refuses PDFs too |
+| Viewer: `DecodeFull` / `DecodePreview` fallbacks after the engine failed | **yes**: Skia, then WIC (a PDF WIC codec installed on the PC loads in-process), then `GlideDecodeShellPreviewW` = `IShellItemImageFactory::GetImage(SIIGBF_THUMBNAILONLY)` with extraction. The thumbnail cache runs a handler inside the calling process when the handler opted out of isolation (`DisableProcessIsolation`), supports only file / item initialisation, or is a legacy `IExtractImage` extractor. An image tab prefetching its neighbours in a PDF folder reaches this in the background | a PDF the engine cannot draw is "can't display"; nothing else is tried |
+| Tab hover previews (`TabPreviewCache`, `SIIGBF_INCACHEONLY`) | yes (cache only: reads thumbcache without instantiating a handler, but runs the Shell item code) | PDFs through Glide's own engine (and its disk cache) |
+| Explorer tile info / size sort (`ExplorerModel.ProbePixelSize` -> `GlideProbeImageW`, WIC) | **yes**: WIC loads every installed codec whose pattern matches `%PDF` | only the page size Glide's engine already measured; never WIC |
+| Viewer size probe when the PDF engine fails (`ImageLoadCoordinator` -> `NativeImageProbe`), frame counts (`ImageFrameProbe`), the start-up preloader (`StartupImagePreloader`) | **yes**: `GlideProbeImageW` -> WIC `CreateDecoderFromFilename` | `NativeImageProbe.TryProbe` returns false for a PDF, for every caller |
+| WIC decodes (`GlideDecodeImageW`, `GlideDecodeImageBoundedExW`, `GlideDecodeImageIntoW`, `GlideDecodeThumbnailW`) | through the viewer fallbacks above | each managed entry refuses a PDF (`NativeImageDecoder.NeverToWic`) |
+| Folder picture previews | no (`FolderPreview.IsPreviewPicture` excludes PDFs) | unchanged |
+| `SHGetFileInfo`, icon extraction, `IExtractIcon` | not used: tile glyphs are Glide's own drawings | unchanged |
+| Preview handlers (`IPreviewHandler`), `IThumbnailProvider` called directly, `IExplorerBrowser` | not used in production (the `IExplorerBrowser` host is dormant code without an entry point) | unchanged |
+| Right-click menu / Properties (Shell context menu, property sheets) | user-initiated only, not the thumbnail path; can load a PDF shell extension in-process | unchanged (not the crash scenario) |
+| Glide's own Explorer provider for `.pdf` | never registered (`WindowsFileAssociationRegistration.NeverClaimed`) | unchanged |
+
+`NativeImageDecoder.TryDecodeShellPreview`, `TryDecodeShellCachedBounded` and `TryDecodeShellCachedBoundedGuarded` all start with
+`ShellThumbnailHandlers.ShellAllowed(path)` (false for `.pdf`), so a future caller cannot reintroduce the path by accident. User-visible
+change: a PDF that the Windows PDF engine cannot draw (or with `GLIDE_PDF_MODE=off`) is "can't display" in the viewer instead of the
+Shell's picture.
+
+### WER LocalDumps (item 6): HKLM, and why
+
+Windows Error Reporting reads `LocalDumps` from `HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps`. Microsoft
+documents no per-user `LocalDumps` key (other WER values such as `DontShowUI` exist per user, `LocalDumps` does not), so a HKCU key
+cannot be relied on. Setup runs elevated (`PrivilegesRequired=admin`), so it writes `HKLM\...\LocalDumps\Glide.exe`: `DumpFolder`
+(REG_EXPAND_SZ) = `%LOCALAPPDATA%\Glide\crash-dumps\wer`, `DumpCount` = 3, `DumpType` = 1 (minidump), removed on uninstall
+(`uninsdeletekey`). WerFault expands `%LOCALAPPDATA%` for the user whose Glide crashed, so each user gets dumps in their own folder.
+WER writes `Glide.exe.<pid>.dmp` into its own `wer` sub-folder and keeps 3 there (its `DumpCount` counts every dump in that folder);
+Glide's own capture writes `glide-<time>-<pid>.dmp` into `crash-dumps` and prunes only `glide-*.dmp` (3 kept), so the two never
+delete each other's dumps.
+This covers what no in-process handler can see (fail-fast, CFG, heap corruption).
+
+### Diagnostic switches for the reporter (item 11)
+
+Read once at start from the environment. When set they are written to crash.log (`pdf_diagnostic_switches`) and the startup trace,
+and every native crash line names the mode (`pdf_mode=...`). Run the command in a Command Prompt, then close Glide completely (also
+from the notification area) and start it again: `setx` only affects programs started afterwards.
+
+| Switch | Effect | Command |
+|---|---|---|
+| `GLIDE_PDF_MODE=shared` | the default: one long-lived engine, pages drawn one at a time | `setx GLIDE_PDF_MODE shared` |
+| `GLIDE_PDF_MODE=perrender` | the 5.2.5 behaviour (a WARP device per render, drawn on the worker) with the fixed release order | `setx GLIDE_PDF_MODE perrender` |
+| `GLIDE_PDF_MODE=stream` | `PdfPage.RenderToStreamAsync`: the engine draws a PNG with its own rasteriser; Glide creates no Direct3D device | `setx GLIDE_PDF_MODE stream` |
+| `GLIDE_PDF_MODE=off` | no PDF rendering at all: tiles keep the PDF glyph, the viewer shows "can't display" | `setx GLIDE_PDF_MODE off` |
+| numbers | `0` = shared, `1` = perrender, `2` = stream, `3` = off (the native mode numbers; `0` is never "off") | `setx GLIDE_PDF_MODE 1` |
+| `GLIDE_PDF_MAX=1` (or 2, 3) | PDF renders at once (default 2, or 3 with 12+ logical processors); anything else is ignored | `setx GLIDE_PDF_MAX 1` |
+| back to the defaults | removes both | `reg delete HKCU\Environment /v GLIDE_PDF_MODE /f` and `reg delete HKCU\Environment /v GLIDE_PDF_MAX /f` |
+
+### How to tell from the reporter's logs which suspect it was
+
+- **No crash any more in the default `shared` mode**: it was the WARP device churn (1), the release order (2) or the per-render threads
+  (8). `perrender` brings the churn back with the new order and the workers: a crash there and none in `shared` points at 1.
+- **`pdf_load_leaked`** lines: the engine did not confirm that cancelled loads ended (3); those documents are kept alive now.
+- **`pdf_engine_fault_recovered`** with `module=d3d10warp.dll+...` or `region=none (heap, executable)`: a fault inside WARP or its JIT code on
+  Glide's engine thread, survived (4). `module=Windows.Data.Pdf.dll+...`: the PDF engine itself.
+- **`first_chance_fault`** (`region=none (heap, executable)` / `none (not mapped)`) followed by `native_crash_details`: the crash itself,
+  caught at first chance, with the thread (`start=d3d10warp.dll`: a WARP rasteriser thread; `start=combase.dll` / `ntdll.dll`: a Windows
+  Runtime or COM pool thread) and the PDF state at that moment (`pdf_drawing=120ms`, `pdf_queued=2`). The handler runs before anyone
+  else's: if Glide went on running after such a line (later lines in the same session), the component that faulted handled it itself
+  (some graphics drivers probe memory that way) and it was not the crash. `first_chance_fault_guarded` alone is not a crash (a guard
+  recovered it).
+- **Crashing in `shared` but not in `stream`**: Glide's own Direct3D / Direct2D use of WARP (1, 2). **Crashing in `stream` too**: the
+  PDF engine itself. **Not with `off`** but with every other mode: a document or the number at once (try `GLIDE_PDF_MAX=1`).
+- **Still crashing with `off`**: not the PDF engine. Look for `unhandled_filter_replaced` (a component replaced Glide's filter) and a
+  `Glide.exe.<pid>.dmp` from WER in `crash-dumps\wer` (a fail-fast no handler sees).
+- **`pdf_engine_stuck`**: a draw hung for more than 10 s; the engine got no more work and the following PDFs were drawn with their own
+  devices. A crash after that line points at the hung draw's document or WARP itself.
+
+Tests (5.2.6): `PdfEngineHardeningTests` (one engine reused across renders and `d3d10warp.dll` loaded throughout, renders on the
+long-lived workers, a busy pool hands the job back, `perrender` / `stream` draw the same page as `shared`, `off` draws nothing and never
+reaches the Shell, the cancel-leak rule, the release order, an engine fault switched off first and never ending the process, the vectored
+handler / reporter / dump flags, no PDF route to the Shell or WIC), `CrashCaptureChildProcessTests` (a CHILD process - this test assembly
+through `dotnet exec`, never Glide.exe - faults on a CreateThread thread, by calling into released memory from managed code, and by
+jumping into a non-executable page; each leaves a crash.log line and a dump, then the child ends itself with `TerminateProcess` (exit
+code 0x7E57) so Windows Error Reporting never sees a crash: no report and no Application Error event per run), `CrashIssue7HardeningTests`
+(switch parsing incl. the numbers, watcher burst coalescing, PDF near-viewport prefetch, a PDF still being written, a busy engine not
+remembered as a failed thumbnail, no PDF into WIC, the journal fence, Setup's LocalDumps key). `PdfEngineHardeningTests` also holds the
+engine with a fake slow draw: a queued render reports "busy" quickly and is not remembered as hanging, and past the stuck limit the next
+PDF is drawn with its own device.
+
+Not covered by tests: the child process is CoreCLR while Glide.exe is NativeAOT (the same native capture; the runtimes end the process
+differently afterwards: CoreCLR fail-fasts on the managed-caller faults, which only the vectored handler sees); a real WARP fault and a
+load that never confirms its end cannot be produced on demand (those rules are pinned on the source); WER LocalDumps is checked in the
+installer script, not by installing.
+
+### Ask the reporter for (5.2.6)
+
+- `%LOCALAPPDATA%\Glide\crash.log`, every `glide-*.dmp` in `%LOCALAPPDATA%\Glide\crash-dumps` and every `Glide.exe.*.dmp` in
+  `%LOCALAPPDATA%\Glide\crash-dumps\wer` (Windows' own dumps, also of a crash no handler inside Glide could see).
+- If it still crashes: the same folder with `setx GLIDE_PDF_MODE perrender`, then `stream`, then `off` (restart Glide after each), and
+  which of them crash.

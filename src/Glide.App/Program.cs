@@ -201,6 +201,9 @@ internal static partial class Program
                 var glideData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Glide");
                 Glide.Imaging.NativeProcessSupport.Start(glideData, AppVersion.DiagnosticTag);
                 Glide.Imaging.DecodeCrashGuard.Initialize(glideData, AppVersion.DiagnosticTag);
+                // 5.2.6: GLIDE_PDF_MODE / GLIDE_PDF_MAX (diagnostic switches for issue #7) are noted when set.
+                if (Glide.Imaging.PdfEngineOptions.AnySet)
+                    StartupTrace.Write("pdf_diagnostic_switches", Glide.Imaging.PdfEngineOptions.Describe(Glide.Imaging.PdfEngineOptions.Mode, Glide.Imaging.PdfEngineOptions.MaxOverride));
             });
 
             // Do not start storage warm-up before Avalonia. The real Glide shell now owns perceived
@@ -281,7 +284,11 @@ internal static partial class Program
         {
             var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Glide");
             Directory.CreateDirectory(root);
-            File.AppendAllText(Path.Combine(root, "crash.log"), $"[{DateTime.UtcNow:O}] {kind} v{AppVersion.DiagnosticTag}{Environment.NewLine}{detail}{Environment.NewLine}{Environment.NewLine}");
+            // 5.2.6 (GitHub issue #7): the PDF engine's state (mode, faulted or not, stuck loads) with every crash line.
+            string pdf;
+            try { pdf = Glide.Imaging.PdfPageRenderer.DiagnosticState(); }
+            catch { pdf = "pdf_engine=unknown"; }
+            File.AppendAllText(Path.Combine(root, "crash.log"), $"[{DateTime.UtcNow:O}] {kind} v{AppVersion.DiagnosticTag}{Environment.NewLine}{detail}{Environment.NewLine}{pdf}{Environment.NewLine}{Environment.NewLine}");
         }
         catch { /* the crash logger cannot log its own failure */ }
     }

@@ -4,6 +4,19 @@ All notable changes to Glide Image Viewer are documented here. The format is bas
 [Keep a Changelog](https://keepachangelog.com/), and the project uses dotted feature releases with
 hyphenated follow-up corrections (for example `4.2.0-1`).
 
+## [5.2.6] - 2026-11-30
+
+### Fixed
+- Setup no longer opens Windows' Default apps page (GitHub issue #8): it opened after every update, also when Glide already was your default viewer. "Integrate with Windows" still makes Glide the default for the formats no other app opens; to make it the default for the others, use **Settings > Windows & developer > Make Glide the default viewer**.
+- Explorer tab: Glide could still close without a word while it made thumbnails for a folder with many PDFs, also in the background (GitHub issue #7, still happening in 5.2.5). It still cannot be reproduced here, so every remaining suspect was changed (`docs/audits/crash-issue-7.md`, 5.2.6):
+  - PDF pages are now drawn by one graphics engine that Glide keeps for as long as it runs, one page at a time, instead of a new software graphics device for every PDF (about 100 for a folder of 100 PDFs). Thumbnails look the same.
+  - A PDF that Windows' PDF engine was still opening when Glide stopped waiting is left alone until Windows confirms it is done with it, instead of being freed while the engine might still use it.
+  - If something inside the PDF engine fails, Glide keeps running, stops using the engine for the session, and notes the failure in crash.log.
+  - Glide no longer asks Windows or another installed PDF app (Adobe Acrobat, Foxit and others) to draw a PDF, because their PDF add-ons can run inside Glide. A PDF that Windows' PDF engine cannot draw now shows "can't display" in the viewer.
+  - When many PDFs are moved or copied into the open folder at once, Glide refreshes the folder at most once a second, prepares PDF thumbnails only near what you see, and waits until a PDF has finished copying before it draws it.
+  - If Glide ever closes unexpectedly again, crash.log records it in more cases (also a crash in code that belongs to no program file), with a more detailed crash dump, and Windows itself now keeps a crash dump in `%LOCALAPPDATA%\Glide\crash-dumps` (set up by Setup, removed on uninstall).
+  - For the bug report: the `GLIDE_PDF_MODE` (`shared`, `perrender`, `stream`, `off`) and `GLIDE_PDF_MAX` (1 to 3) environment variables change how PDFs are drawn, to find out which part was the cause (`docs/audits/crash-issue-7.md`).
+
 ## [5.2.5] - 2026-11-30
 
 ### Fixed

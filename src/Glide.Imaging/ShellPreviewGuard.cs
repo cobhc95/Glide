@@ -44,6 +44,13 @@ public static class ShellPreviewGuard
     /// </summary>
     internal const int MaxLiveShellCalls = 4;
 
+    /// <summary>
+    /// 5.2.6 (GitHub issue #7): the long-lived multithreaded-apartment workers that run the PDF renders (every
+    /// <see cref="ApartmentState.MTA"/> call): the render gate's limit plus two, so a worker that is just finishing never forces a new
+    /// thread. A render that finds them all busy (stuck inside the engine) gets a fresh thread of its own, as before.
+    /// </summary>
+    internal static LongLivedWorkerPool PdfWorkers { get; } = new("Glide PDF worker", ApartmentState.MTA, PdfPageRenderer.MaxConcurrentRenders + 2);
+
     /// <summary>The gate of the Shell calls (STA workers); replaced by <see cref="ResetForTests"/>.</summary>
     internal static NativeWorkGate ShellGate { get; private set; } = new("shell", MaxLiveShellCalls);
 
@@ -101,6 +108,8 @@ public static class ShellPreviewGuard
 
     /// <summary>
     /// Runs <paramref name="work"/> on a fresh single-threaded-apartment worker and waits for it for at most <see cref="Timeout"/>.
+    /// 5.2.6: never asked about a PDF by Glide (a PDF's Shell handler is a third-party PDF handler that may run inside Glide's process;
+    /// see <see cref="ShellThumbnailHandlers.ShellAllowed"/>).
     /// Returns true with the picture, or false when the work produced nothing, the file is known to hang, there is no worker to
     /// spare, or the limit passed. Throws <see cref="OperationCanceledException"/> when the ambient token is cancelled first.
     /// </summary>
@@ -151,10 +160,15 @@ public static class ShellPreviewGuard
                 finally { ticket?.ReleaseByWorker(); } // only now, when the native call has returned, is the slot free
             });
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
-            var worker = new Thread(job.Run) { IsBackground = true, Name = threadName };
-            worker.SetApartmentState(apartment);
-            try { worker.Start(); }
-            catch (Exception ex) when (ex is OutOfMemoryException or ThreadStartException) { return false; } // no thread to spare: no picture
+            // 5.2.6: PDF renders (MTA) run on the long-lived PDF workers; a Shell call (STA: somebody else's handler, which may leave
+            // state on its thread) and a PDF render that finds every PDF worker busy get a fresh thread of their own.
+            if (apartment != ApartmentState.MTA || !PdfWorkers.TryRun(job.Run))
+            {
+                var worker = new Thread(job.Run) { IsBackground = true, Name = threadName };
+                worker.SetApartmentState(apartment);
+                try { worker.Start(); }
+                catch (Exception ex) when (ex is OutOfMemoryException or ThreadStartException) { return false; } // no thread to spare: no picture
+            }
 
             var finished = token.CanBeCanceled
                 ? WaitHandle.WaitAny(new[] { job.Done.WaitHandle, token.WaitHandle }, limit) == 0

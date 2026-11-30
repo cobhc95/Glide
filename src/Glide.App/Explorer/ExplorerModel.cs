@@ -347,6 +347,10 @@ internal static class ExplorerModel
     {
         try
         {
+            // 5.2.6 (GitHub issue #7): a PDF is never handed to the Windows codecs (WIC loads any PDF codec installed on the PC into
+            // Glide's process). Its size is known once Glide's own engine drew it.
+            if (Glide.Imaging.PdfPageRenderer.IsPdfPath(path))
+                return Glide.Imaging.PdfPageRenderer.TryGetKnownDimensions(path, out var pdf) ? pdf : null;
             if (Glide.Imaging.BuiltInRasterDecoder.TryProbeDimensions(path, out var raster) && raster.IsValid) return raster;
             if (Glide.Imaging.ImageHeaderProbe.TryProbe(path, out var header) && header.IsValid) return header;
             if (Glide.Imaging.NativeImageProbe.TryProbe(path, out var native) && native.Width > 0 && native.Height > 0)

@@ -175,14 +175,19 @@ public partial class MainWindow
         });
     }
 
+    /// <summary>5.2.6: the least time between two folder-watcher refreshes of the shown Explorer folder.</summary>
+    internal static readonly TimeSpan ExplorerWatchMinInterval = TimeSpan.FromSeconds(1);
+
     /// <summary>Watches the shown Explorer folder for outside changes (one watcher; retargeted when the shown folder changes).</summary>
     private void EnsureExplorerFolderWatch(string folder)
     {
         try
         {
+            // 5.2.6 (GitHub issue #7): a burst (100 PDFs moved or copied in) is reported at most once a second, so it becomes a few
+            // refreshes instead of one after every short pause; each refresh applies only the difference and keeps the tiles it has.
             _explorerFolderWatch ??= new FolderWatchService((watched, _) =>
                 Dispatcher.UIThread.Post(() => OnExplorerFolderChanged(watched), DispatcherPriority.Background),
-                TimeSpan.FromMilliseconds(200), explorer: true);
+                TimeSpan.FromMilliseconds(200), explorer: true, minInterval: ExplorerWatchMinInterval);
             _explorerFolderWatch.Watch(folder);
         }
         catch (Exception ex)

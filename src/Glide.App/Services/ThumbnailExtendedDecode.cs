@@ -100,9 +100,11 @@ internal static class ThumbnailExtendedDecode
             width = Math.Max(16, width);
             // The box is as wide as the tile and tall enough for any page shape the tile would show.
             var status = PdfPageRenderer.TryRenderPage(path, 0, width, width * 4, out var bitmap);
+            // 5.2.6: the shared PDF engine was busy with another page: try this one again later (not a failed file).
+            if (status == PdfRenderStatus.EngineBusy) throw new ThumbnailRetryLaterException("The PDF engine was busy.");
             return status == PdfRenderStatus.Ok && bitmap is not null ? FitToWidth(bitmap, width) : null;
         }
-        catch (Exception ex) when (ex is not OutOfMemoryException) { return null; }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not ThumbnailRetryLaterException) { return null; }
     }
 
     /// <summary>
