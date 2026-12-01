@@ -454,6 +454,23 @@ public sealed class PdnDecoderTests : IDisposable
     }
 
     [Fact]
+    public void A_small_paint_net_2_0_file_decodes_when_little_memory_is_free()
+    {
+        // 5.2.7: a Paint.NET 2.0 file has no header, so the gunzip limit used to stay at 1 GiB and the memory check asked for 2 GiB free;
+        // with 1 GiB free a 1 KB file was refused. The limit now follows the compressed size.
+        var legacy = Doc(3, 2, new PdnLayer(3, 2, Gradient));
+        legacy.Container = Container.Pdn20;
+        var file = Temp(_files, legacy.Build(), ".pdn");
+        DecodeMemoryGuard.SnapshotOverrideForTests = () => new DecodeMemoryGuard.MemorySnapshot(1UL << 30, 1UL << 30);
+        try
+        {
+            var pixels = Decode(file);
+            Assert.Equal((3, 2), (pixels.Width, pixels.Height));
+        }
+        finally { DecodeMemoryGuard.SnapshotOverrideForTests = null; }
+    }
+
+    [Fact]
     public void Bounded_preview_uses_the_thumbnail_only_when_it_is_large_enough()
     {
         var doc = Doc(8, 6, new PdnLayer(8, 6, (_, _) => SKColors.Red));

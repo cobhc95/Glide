@@ -81,12 +81,13 @@ public partial class MainWindow
             "tabs.afterCloseActivate", "explorer.scrollSpeed", "explorer.scrollMode", "explorer.scrollRows", "explorer.scrollPixels",
             // The thumbnail disk cache is started, resized or stopped by SettingsService.Publish (ThumbnailCacheSettings.Apply).
             "explorer.thumbnailCache", "explorer.thumbnailCacheMaxMb"), ReadAtUse),
+        // 5.2.0: thumbnail lanes and the whole-folder preparation (ApplyThumbnailLoadSettings). 5.2.7: the separate decode process
+        // (performance.separateProcessDecoding) is applied process-wide by SettingsService.Publish (DecodeIsolation.SetMode).
+        [SettingEffectOwner.Performance] = new(Ids("performance.thumbnailLanes", "performance.thumbnailPrepareFolder", "performance.separateProcessDecoding"),
+            static (w, _) => w.ApplyThumbnailLoadSettings()),
         // Settings-window-only preferences: the main window never reads them.
         [SettingEffectOwner.Fullscreen] = new(Ids("fullscreen.hideCursor", "fullscreen.hideCursorWindowed", "fullscreen.hideCursorDelay", "fullscreen.hideCursorMode"),
             static (w, _) => w.ResetFullscreenCursorTimer()),
-        // 5.2.0: thumbnail lanes and the whole-folder preparation (ApplyThumbnailLoadSettings).
-        [SettingEffectOwner.Performance] = new(Ids("performance.thumbnailLanes", "performance.thumbnailPrepareFolder"),
-            static (w, _) => w.ApplyThumbnailLoadSettings()),
         [SettingEffectOwner.General] = new(Ids("general.confirmDiscardSettings", "search.showRelatedResults"), ReadAtUse),
     };
 

@@ -35,6 +35,12 @@ if(MSVC)
   endif()
   target_compile_options(Glide.Native PRIVATE /guard:cf /sdl ${GLIDE_SPECTRE_OPTION})
   target_link_options(Glide.Native PRIVATE /guard:cf /CETCOMPAT /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /OPT:REF /OPT:ICF)
+  # 5.2.7 (issue #7): Release builds keep a PDB, so a crash.log "stack=" frame (Glide.Native.dll+0x...) maps to source. build.cmd
+  # moves it to symbols\<version>\; it never ships. /Zi + /DEBUG only add a debug-directory entry to the DLL: /OPT:REF /OPT:ICF
+  # (above) keep the code the same as without /DEBUG, /INCREMENTAL:NO adds no padding, and /PDBALTPATH records the PDB's
+  # file name only (no build folder, which holds the user name; written literally: CMake escapes %_PDB% for MSBuild).
+  target_compile_options(Glide.Native PRIVATE "$<$<CONFIG:Release>:/Zi;/FS>")
+  target_link_options(Glide.Native PRIVATE "$<$<CONFIG:Release>:/DEBUG;/INCREMENTAL:NO;/PDBALTPATH:Glide.Native.pdb>")
 endif()
 
 # 5.1.7: vendored libwebp (decode only, multi-threaded) for still WebP files: decoder-native reduced-size decode (Explorer

@@ -218,7 +218,7 @@ LoadWait WaitForOperation(IUnknown* operation, const std::atomic<bool>* finished
         g_stuckLoads.fetch_add(1);
         return LoadWait::Stuck; // its state cannot be read: assume it still runs
     }
-    const ULONGLONG started = GetTickCount64();
+    const ULONGLONG started = GlideTickNow();
     ULONGLONG cancelledAt = 0;
     bool cancelRequested = false;
     for (int spin = 0;; ++spin)
@@ -231,12 +231,15 @@ LoadWait WaitForOperation(IUnknown* operation, const std::atomic<bool>* finished
             g_stuckLoads.fetch_add(1);
             return LoadWait::Stuck; // `info` is not released either
         }
-        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG now = GlideTickNow();
         if (status != ABI::Windows::Foundation::AsyncStatus::Started)
         {
             // Completed or Error before anybody cancelled: the work itself reported its end. Anything else needs the handler.
+            // 5.2.7 (issue #7): with a handler registered, only the handler confirms the end, for Completed and Error too. The status
+            // changes before the operation has called its Completed delegate on a pool thread; releasing the operation, the streams and
+            // the document copy at that moment raced the end of that pool-thread work. The handler normally fires within microseconds.
             const bool endedOnItsOwn = !cancelRequested && status != ABI::Windows::Foundation::AsyncStatus::Canceled;
-            const bool confirmed = endedOnItsOwn || (finished && finished->load());
+            const bool confirmed = finished ? finished->load() : endedOnItsOwn;
             if (confirmed)
             {
                 if (status == ABI::Windows::Foundation::AsyncStatus::Completed && !cancelRequested)
@@ -262,15 +265,15 @@ LoadWait WaitForOperation(IUnknown* operation, const std::atomic<bool>* finished
                 g_stuckLoads.fetch_add(1);
                 return LoadWait::Stuck;
             }
-            if (cancelledAt == 0) cancelledAt = now; // a "Canceled" nobody asked for: give it the same grace
+            if (cancelledAt == 0) cancelledAt = now; // ended, handler not run yet (or a "Canceled" nobody asked for): the same grace
         }
-        else if (!cancelRequested && now - started > timeoutMs)
+        else if (!cancelRequested && GlideElapsedMs(started, now) > timeoutMs)
         {
             info->Cancel(); // a request: the work stops at its next check, and only then (Completed handler) may its inputs go
             cancelRequested = true;
             cancelledAt = now;
         }
-        if (cancelledAt != 0 && now - cancelledAt > kCancelGraceMs)
+        if (cancelledAt != 0 && GlideElapsedMs(cancelledAt, now) > kCancelGraceMs)
         {
             g_stuckLoads.fetch_add(1);
             result = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
@@ -479,7 +482,32 @@ EngineObjects g_engine; // engine thread only; never released
 std::atomic<bool> g_engineReady{ false };
 std::atomic<int> g_engineCreations{ 0 };
 std::atomic<int> g_engineDraws{ 0 };
+// 5.2.7 (review): when the current draw began (the real tick) and, separately, whether one is running. 5.2.6 kept both in one value,
+// the tick with its lowest bit forced on, with 0 for "idle": on an even tick a check in the same millisecond computed tick - (tick + 1), which wraps to
+// ~2^64, so EngineStuck() latched "stuck" for the session after a draw of 0 ms, and every later PDF got a WARP device of its own (the
+// 5.2.5 churn 5.2.6 was meant to end). Reproduced by the review: 120 quick renders from three callers latched in both runs.
 std::atomic<ULONGLONG> g_drawingSince{ 0 };
+std::atomic<bool> g_drawing{ false };
+std::atomic<int> g_perRenderDevices{ 0 };
+std::atomic<int> g_fallbackDevices{ 0 };
+std::atomic<int> g_fallbackInFlight{ 0 };
+std::atomic<int> g_streamRenders{ 0 };
+std::atomic<int> g_engineApartment{ -1 };
+std::atomic<int> g_renderApartment{ -1 };
+std::atomic<int> g_apartmentRefused{ 0 };
+std::atomic<bool> g_engineComFailed{ false };
+// 5.2.7 (review): what a render does when the shared engine is stuck in a hung draw. 0 (Glide's own process, the helper unavailable):
+// at most ONE fallback device at a time beside the hung one, others are "busy". 1 (the decode helper): always "busy"; the helper's
+// supervisor ends and restarts the whole process once the hung draw passes its time limit, instead of more WARP devices next to it.
+std::atomic<int> g_stuckPolicy{ 0 };
+
+// The apartment of the calling thread (-1 when COM cannot say).
+int CurrentApartment()
+{
+    APTTYPE type{};
+    APTTYPEQUALIFIER qualifier{};
+    return SUCCEEDED(CoGetApartmentType(&type, &qualifier)) ? static_cast<int>(type) : -1;
+}
 
 int EngineDrawUnguarded(DrawRequest& request)
 {
@@ -491,7 +519,7 @@ int EngineDrawUnguarded(DrawRequest& request)
     if (!g_engineReady.load())
     {
         if (!CreateEngineObjects(GetApi(), g_engine)) return kStatusFailed; // tried again with the next render
-        g_engineCreations.fetch_add(1);
+        g_engineCreations.fetch_add(1); // the shared engine's device (crash state: sharedDevices)
         g_engineReady.store(true);
     }
     g_engineDraws.fetch_add(1);
@@ -517,7 +545,12 @@ DWORD WINAPI EngineThread(LPVOID)
 {
     // The engine objects belong to this thread and the multithreaded apartment; the thread never leaves it (it lives as long as the
     // process). A page that recurses without end overflows the stack inside the engine; exception handling then needs a reserve.
-    (void)GlideCoInitializeMta();
+    // 5.2.7 (review): the result is checked. The thread lives as long as the process, so a successful initialisation is never
+    // balanced (there is no exit to balance it at); a thread that ends up outside the multithreaded apartment draws nothing.
+    const HRESULT com = GlideCoInitializeMta();
+    const int apartment = CurrentApartment();
+    g_engineApartment.store(apartment);
+    if (FAILED(com) && apartment != APTTYPE_MTA) g_engineComFailed.store(true);
     ULONG guarantee = 256 * 1024;
     SetThreadStackGuarantee(&guarantee);
     if (const HMODULE kernel = GetModuleHandleW(L"kernel32.dll"))
@@ -537,12 +570,15 @@ DWORD WINAPI EngineThread(LPVOID)
 
         int status = kStatusFailed;
         bool faulted = false;
-        if (!g_engineFaulted.load())
+        if (!g_engineFaulted.load() && !g_engineComFailed.load())
         {
-            g_drawingSince.store(GetTickCount64() | 1);
+            g_drawingSince.store(GlideTickNow()); // the real tick (5.2.7 review; see g_drawing)
+            g_drawing.store(true);
+            const GlideActivity previous = GlideActivitySet(GlideStageRender, GlideRouteShared);
             auto body = [&]() -> int { return EngineDrawUnguarded(*request); };
             status = PdfGuarded(body, kStatusFailed, faulted);
-            g_drawingSince.store(0);
+            GlideActivityRestore(previous);
+            g_drawing.store(false);
         }
         GlideFault fault{};
         if (faulted)
@@ -586,8 +622,7 @@ bool EngineThreadAvailable()
 bool EngineStuck()
 {
     if (g_engineStuck.load()) return true;
-    const ULONGLONG since = g_drawingSince.load();
-    if (since != 0 && GetTickCount64() - since > g_engineStuckMs) g_engineStuck.store(true);
+    if (g_drawing.load() && GlideElapsedMs(g_drawingSince.load(), GlideTickNow()) > g_engineStuckMs) g_engineStuck.store(true);
     return g_engineStuck.load();
 }
 
@@ -638,7 +673,7 @@ EngineRoute DrawOnEngine(ABI::Windows::Data::Pdf::IPdfPage* page, std::uint32_t 
     g_queueTail = &request;
     g_queued.fetch_add(1);
     WakeConditionVariable(&g_engineWake);
-    const ULONGLONG queuedAt = GetTickCount64();
+    const ULONGLONG queuedAt = GlideTickNow();
     ULONGLONG giveUpAt = queuedAt + g_engineQueueWaitMs;
     if (callStart + g_callBudgetMs < giveUpAt) giveUpAt = std::max<ULONGLONG>(callStart + g_callBudgetMs, queuedAt + 250);
     while (request.state != kDone)
@@ -651,7 +686,7 @@ EngineRoute DrawOnEngine(ABI::Windows::Data::Pdf::IPdfPage* page, std::uint32_t 
                 ReleaseSRWLockExclusive(&g_engineLock);
                 return EngineRoute::OwnDevice;
             }
-            if (GetTickCount64() > giveUpAt)
+            if (GlideTickNow() > giveUpAt)
             {
                 WithdrawLocked(request);
                 ReleaseSRWLockExclusive(&g_engineLock);
@@ -711,7 +746,7 @@ int DrawToStream(const Api& api, ABI::Windows::Data::Pdf::IPdfPage* page, std::u
         if (FAILED(optionsObject->QueryInterface(IID_PPV_ARGS(&options))) || !options) goto done;
         ABI::Windows::UI::Color white{ 255, 255, 255, 255 };
         // The default encoder (PNG): the engine refuses BMP here. The picture is decoded by Microsoft's own WIC decoder only
-        // (GUID_VendorMicrosoft below), never by a third-party codec installed on the PC.
+        // (CLSID_WICPngDecoder below, 5.2.7), never by a third-party codec installed on the PC.
         if (FAILED(options->put_DestinationWidth(destWidth)) || FAILED(options->put_DestinationHeight(destHeight)) ||
             FAILED(options->put_BackgroundColor(white)) || FAILED(options->put_IsIgnoringHighContrast(TRUE)))
             goto done;
@@ -736,7 +771,9 @@ int DrawToStream(const Api& api, ABI::Windows::Data::Pdf::IPdfPage* page, std::u
         const LARGE_INTEGER zero{};
         comStream->Seek(zero, STREAM_SEEK_SET, nullptr);
         if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) || !wic) goto done;
-        if (FAILED(wic->CreateDecoderFromStream(comStream, &GUID_VendorMicrosoft, WICDecodeMetadataCacheOnDemand, &decoder)) || !decoder) goto done;
+        // 5.2.7: Windows' own PNG decoder by its CLSID (a vendor GUID passed to CreateDecoderFromStream is only a preference).
+        if (FAILED(CoCreateInstance(CLSID_WICPngDecoder, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&decoder))) || !decoder) goto done;
+        if (FAILED(decoder->Initialize(comStream, WICDecodeMetadataCacheOnDemand))) goto done;
         if (FAILED(decoder->GetFrame(0, &frame)) || !frame) goto done;
         if (FAILED(wic->CreateFormatConverter(&converter)) || !converter) goto done;
         if (FAILED(converter->Initialize(frame, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) goto done;
@@ -791,10 +828,17 @@ void GlidePdfReadCrashState(GlidePdfCrashState* state)
     state->stuck = g_engineStuck.load() ? 1 : 0;
     state->stuckLoads = g_stuckLoads.load();
     state->engineReady = g_engineReady.load() ? 1 : 0;
-    const ULONGLONG since = g_drawingSince.load();
-    state->drawing = since != 0 ? 1 : 0;
-    state->drawingMs = since != 0 ? static_cast<unsigned>(std::min<ULONGLONG>(GetTickCount64() - since, 0xFFFFFFFFull)) : 0;
+    const bool drawing = g_drawing.load();
+    state->drawing = drawing ? 1 : 0;
+    state->drawingMs = drawing ? static_cast<unsigned>(std::min<ULONGLONG>(GlideElapsedMs(g_drawingSince.load(), GlideTickNow()), 0xFFFFFFFFull)) : 0;
     state->queued = g_queued.load();
+    state->sharedDevices = g_engineCreations.load();
+    state->perRenderDevices = g_perRenderDevices.load();
+    state->fallbackDevices = g_fallbackDevices.load();
+    state->streamRenders = g_streamRenders.load();
+    state->engineApartment = g_engineApartment.load();
+    state->renderApartment = g_renderApartment.load();
+    state->apartmentRefused = g_apartmentRefused.load();
 }
 
 static int GlidePdfRenderPageUnguarded(const std::uint8_t* data, std::uint32_t size, std::uint32_t pageIndex, std::uint32_t destWidth, std::uint32_t destHeight, float fitScale, std::uint32_t fitMaxSide, PdfDecodedImage* image, PdfPageInfo* info);
@@ -832,9 +876,30 @@ extern "C" __declspec(dllexport) int __cdecl GlidePdfEngineUsable(int* stuckLoad
 // following PDFs draw with a device of their own); `stuckLoads` as in GlidePdfEngineUsable.
 extern "C" __declspec(dllexport) int __cdecl GlidePdfEngineState(int* stuck, int* stuckLoads)
 {
-    if (stuck) *stuck = g_engineStuck.load() ? 1 : 0;
+    if (stuck) *stuck = EngineStuck() ? 1 : 0; // 5.2.7: evaluated here too (with the saturating clock), not only read
     if (stuckLoads) *stuckLoads = g_stuckLoads.load();
     return g_engineFaulted.load() ? 0 : 1;
+}
+
+// 5.2.7 (review): 1 in the decode helper (a render that finds the shared engine stuck answers "busy"; the supervisor recycles the
+// helper), 0 in Glide's own process (at most one fallback device at a time). Returns the previous policy.
+extern "C" __declspec(dllexport) int __cdecl GlidePdfSetStuckPolicy(int policy)
+{
+    return g_stuckPolicy.exchange(policy != 0 ? 1 : 0);
+}
+
+// 5.2.7 (review): devices per route and the apartments, for the diagnostics line and tests. Returns the mode.
+extern "C" __declspec(dllexport) int __cdecl GlidePdfRouteStats(int* sharedDevices, int* perRenderDevices, int* fallbackDevices,
+                                                                int* streamRenders, int* engineApartment, int* renderApartment, int* apartmentRefused)
+{
+    if (sharedDevices) *sharedDevices = g_engineCreations.load();
+    if (perRenderDevices) *perRenderDevices = g_perRenderDevices.load();
+    if (fallbackDevices) *fallbackDevices = g_fallbackDevices.load();
+    if (streamRenders) *streamRenders = g_streamRenders.load();
+    if (engineApartment) *engineApartment = g_engineApartment.load();
+    if (renderApartment) *renderApartment = g_renderApartment.load();
+    if (apartmentRefused) *apartmentRefused = g_apartmentRefused.load();
+    return g_mode.load();
 }
 
 // 5.2.6, tests only: the engine thread waits `ms` as if drawing (returns 0 when a hold is already running); limits for the queue wait,
@@ -906,7 +971,7 @@ extern "C" __declspec(dllexport) int __cdecl GlidePdfRenderPageFit(const std::ui
 
 static int GlidePdfRenderPageUnguarded(const std::uint8_t* data, std::uint32_t size, std::uint32_t pageIndex, std::uint32_t destWidth, std::uint32_t destHeight, float fitScale, std::uint32_t fitMaxSide, PdfDecodedImage* image, PdfPageInfo* info)
 {
-    const ULONGLONG callStart = GetTickCount64();
+    const ULONGLONG callStart = GlideTickNow();
     if (image) *image = {};
     if (info) *info = {};
     if (!image || !info || !data || size < 8) return kStatusFailed;
@@ -923,8 +988,20 @@ static int GlidePdfRenderPageUnguarded(const std::uint8_t* data, std::uint32_t s
     const Api& api = GetApi();
     if (!api.ok) return kStatusFailed;
 
+    // 5.2.7 (review): the result is checked. Success is balanced below (CoUninitialize, unless a load was leaked). A thread that already
+    // has an apartment (RPC_E_CHANGED_MODE) is used only when that apartment is the multithreaded one: Windows.Data.Pdf objects created
+    // in a single-threaded apartment without a message loop would wait for calls that never arrive. Otherwise the render fails cleanly.
     const HRESULT comResult = GlideCoInitializeMta();
-    const bool uninitialize = SUCCEEDED(comResult); // RPC_E_CHANGED_MODE: the thread already has an apartment, use it as it is
+    const bool uninitialize = SUCCEEDED(comResult);
+    const int apartment = CurrentApartment();
+    g_renderApartment.store(apartment);
+    if (apartment != APTTYPE_MTA)
+    {
+        g_apartmentRefused.fetch_add(1);
+        if (uninitialize) CoUninitialize();
+        return kStatusFailed;
+    }
+    GlideActivityScope activity(GlideStageLoad, mode == kModePerRender ? GlideRoutePerRender : mode == kModeStream ? GlideRouteStream : GlideRouteShared);
 
     IStream* memory = nullptr;
     ABI::Windows::Storage::Streams::IRandomAccessStream* randomAccess = nullptr;
@@ -1007,20 +1084,49 @@ static int GlidePdfRenderPageUnguarded(const std::uint8_t* data, std::uint32_t s
         switch (mode)
         {
         case kModePerRender:
-            if (CreateEngineObjects(api, perRender)) status = DrawPage(perRender, page, destWidth, destHeight, image);
+        {
+            const GlideActivity drawing = GlideActivitySet(GlideStageRender, GlideRoutePerRender);
+            if (CreateEngineObjects(api, perRender))
+            {
+                g_perRenderDevices.fetch_add(1);
+                status = DrawPage(perRender, page, destWidth, destHeight, image);
+            }
+            GlideActivityRestore(drawing);
             break;
+        }
         case kModeStream:
+        {
+            const GlideActivity drawing = GlideActivitySet(GlideStageRender, GlideRouteStream);
+            g_streamRenders.fetch_add(1);
             status = DrawToStream(api, page, destWidth, destHeight, image, leakDocument);
+            GlideActivityRestore(drawing);
             if (leakDocument) leak = true; // the render still runs: this thread keeps its apartment too
             break;
+        }
         default:
         {
             bool engineFaulted = false;
             const EngineRoute route = DrawOnEngine(page, destWidth, destHeight, image, callStart, status, engineFaulted);
             if (engineFaulted) leakDocument = true; // the engine faulted drawing this page: its objects are not touched again
-            // The engine is stuck in a draw, or its thread could not be started: this render draws with its own device, as in
-            // "perrender" (released after the page and the document).
-            if (route == EngineRoute::OwnDevice && CreateEngineObjects(api, perRender)) status = DrawPage(perRender, page, destWidth, destHeight, image);
+            if (route != EngineRoute::OwnDevice) break;
+            // The engine is stuck in a draw, or its thread could not be started. 5.2.7 (review): in the decode helper this page is
+            // "busy" (the helper is recycled once the hung draw passes its limit); in Glide's own process at most ONE device of its own
+            // exists at a time beside the hung engine, as in "perrender" (released after the page and the document).
+            status = kStatusEngineBusy;
+            if (g_stuckPolicy.load() != 0) break;
+            if (g_fallbackInFlight.fetch_add(1) == 0)
+            {
+                const GlideActivity drawing = GlideActivitySet(GlideStageRender, GlideRouteFallback);
+                status = kStatusFailed;
+                if (CreateEngineObjects(api, perRender))
+                {
+                    g_fallbackDevices.fetch_add(1);
+                    status = DrawPage(perRender, page, destWidth, destHeight, image);
+                }
+                ReleaseEngineObjects(perRender); // the device is gone before the next fallback may create one
+                GlideActivityRestore(drawing);
+            }
+            g_fallbackInFlight.fetch_sub(1);
             break;
         }
         }

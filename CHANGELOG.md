@@ -4,6 +4,34 @@ All notable changes to Glide Image Viewer are documented here. The format is bas
 [Keep a Changelog](https://keepachangelog.com/), and the project uses dotted feature releases with
 hyphenated follow-up corrections (for example `4.2.0-1`).
 
+## [5.2.7] - 2026-12-01
+
+### Changed
+- If Glide closes unexpectedly, crash.log now names the call path of the crash (program names and offsets only, no file names), so it can be shared publicly in a bug report instead of the crash dumps (GitHub issue #7).
+- Every crash.log entry now says which Glide process wrote it (process id, start time, and whether it was Glide itself or its helper process) and what that thread was doing (loading or drawing a PDF, a Windows thumbnail, a picture), still without any file name. The helper process writes to the same crash.log, so there is one file to send. A "not implemented" error that Windows raises and then handles itself is also noted (at most 3 times), because one came right before the crash in GitHub issue #7.
+
+### Added
+- Settings > Performance > **Separate process for PDFs and Windows thumbnails** (Automatic, On, Off). With Automatic (the default) Glide draws PDFs and asks Windows for thumbnails in a small helper process, so a crash inside the Windows PDF engine or another program's thumbnail add-on costs one thumbnail instead of closing Glide (GitHub issue #7). If the helper crashes, the tile shows its file-type icon, the helper starts again, and a file that crashed it is skipped until Glide restarts.
+
+### Fixed
+- Explorer tab: Glide could still close without a word on one PC while it made thumbnails for a folder with many PDFs and WebP pictures, and also right after it was closed (GitHub issue #7, still happening in 5.2.6). It still cannot be reproduced here, so this is a fourth attempt rather than a confirmed fix: it changes every remaining way we found that fits the crash report (`docs/audits/crash-issue-7.md`, 5.2.7):
+  - A timing mistake in 5.2.6 could switch off its one long-lived PDF graphics engine after the very first PDFs: a page that took less than a millisecond was sometimes measured as having taken billions of milliseconds, the engine was then treated as hung for the rest of the session, and every later PDF got a software graphics device of its own again (the 5.2.5 behaviour 5.2.6 was meant to end). Fixed; if a PDF page really hangs, Glide no longer starts more than one extra graphics device next to it, and in the helper process the helper is restarted instead.
+  - PDF pages are drawn only on threads that are set up the way the Windows PDF engine needs; a thread that is not is refused cleanly instead of being used anyway.
+  - PDFs and Windows thumbnails are made in the separate helper process (see Added). The helper can never outlive Glide, never keeps Glide waiting when it is slow to start or blocked by security software, and a thumbnail you scroll away from is dropped in the helper instead of being drawn anyway.
+  - If Glide ever closes unexpectedly while it is making a kind of thumbnail, the next start keeps that kind away from Glide's own process (in the helper, or switched off when the helper cannot run) until Glide has closed normally twice, and a small notice says so with a link to the setting. Explorer tabs restored at start-up no longer restart it right away.
+  - Closing Glide now saves everything first and then ends the process at once, instead of shutting down the PDF engine, the graphics engine and Windows' picture components while Windows may still be finishing work for them. A crash during that last moment is noted separately in crash.log.
+  - Image decoders that other programs install into Windows (third-party, non-Microsoft WIC codecs: camera raw packs, "all formats" packs, PDF add-ons) are no longer used inside Glide at all. Glide uses Windows' built-in decoders, and for a file only they can read Microsoft's own codecs from the Store (HEIF, AVIF, Raw Image Extension, JPEG XL). Camera RAW files are no longer shown as their small built-in preview by Windows' TIFF decoder.
+  - Glide no longer asks Windows for a thumbnail inside its own process for formats it decodes itself.
+  - SVG thumbnails are drawn by Glide's own SVG renderer instead of a software graphics device per picture (the kind of device churn 5.2.6 removed for PDFs). Very complex SVGs can take a little longer to appear.
+  - Large JPEG, TIFF and BMP decodes that are split over several threads always wait for all of them before giving the picture's memory back, also when reading the file fails half-way (for example a OneDrive file that cannot be downloaded); WebP thumbnails no longer use a background thread that could fail on such files.
+  - A failure deep inside Windows' own components while a picture is decoded is no longer papered over; Glide ends at that point with a precise crash report instead of crashing later at random.
+  - Glide.exe is now built with Control Flow Guard, and Windows ends Glide where memory damage is found, so a crash report points at the cause instead of a random later moment.
+- Overlay mode with more than one Glide window:
+  - A see-through picture in Overlay mode (a PNG with a transparent background) turned grey as soon as a second picture opened in another window, in Overlay mode or not, or when another window applied a setting. Every window now keeps its own transparency.
+  - The Overlay's X closed every Glide window. It now closes only that window; it still exits Glide when it is the last window.
+  - Two Overlays could flash or keep jumping in front of each other, especially with Always on top (Hard). They no longer repaint each other, and Always on top keeps them in the order you last clicked them, above other programs.
+- Paint.NET 2.0 files (which have no header) could be refused as "too large" when the PC was short on free memory, even when the file was tiny.
+
 ## [5.2.6] - 2026-11-30
 
 ### Fixed

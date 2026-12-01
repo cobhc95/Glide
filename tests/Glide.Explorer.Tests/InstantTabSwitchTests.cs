@@ -35,14 +35,23 @@ public sealed class InstantTabSwitchTests
             Assert.Equal(explorerId, h.Get<Guid>("_explorerDisplayedTabId"));
             Assert.NotNull(h.Get<string?>("_explorerLoadedFolder"));
 
-            var settingsFile = Directory.GetFiles(h.SettingsRoot, "*", SearchOption.AllDirectories).Select(File.GetLastWriteTimeUtc).DefaultIfEmpty().Max();
+            // 5.2.7: the thumbnail disk cache lives inside the settings folder (since 5.2.3) and keeps writing tiles in the background;
+            // those writes are not a reload or a settings save, so they are not counted.
+            static DateTime LastSettingsWrite(string root)
+            {
+                var cache = Path.Combine(root, Glide.Imaging.ThumbnailDiskCache.FolderName) + Path.DirectorySeparatorChar;
+                return Directory.GetFiles(root, "*", SearchOption.AllDirectories)
+                    .Where(f => !f.StartsWith(cache, StringComparison.OrdinalIgnoreCase))
+                    .Select(File.GetLastWriteTimeUtc).DefaultIfEmpty().Max();
+            }
+            var settingsFile = LastSettingsWrite(h.SettingsRoot);
             await ActivateAsync(h, explorerId);
             Assert.True(h.BrowserView.IsVisible);
             Assert.Same(source, h.Surface.Repeater.ItemsSource);
             Assert.False(h.Get<bool>("_explorerListing"), "the folder was read again from scratch");
             await h.SettleAsync();
             Assert.Same(tileBefore, h.Tile(ExplorerHarness.ImageB));
-            var settingsAfter = Directory.GetFiles(h.SettingsRoot, "*", SearchOption.AllDirectories).Select(File.GetLastWriteTimeUtc).DefaultIfEmpty().Max();
+            var settingsAfter = LastSettingsWrite(h.SettingsRoot);
             Assert.Equal(settingsFile, settingsAfter);
         });
     }

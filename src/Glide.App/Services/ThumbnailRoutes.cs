@@ -103,6 +103,20 @@ internal static class ThumbnailRoutes
 
     public static bool CanThumbnail(string? path) => RouteFor(path) != ThumbnailRoute.None;
 
+    /// <summary>
+    /// 5.2.7 (GitHub issue #7): the native engine a decode of this file runs in Glide's process, for crash-loop protection
+    /// (<see cref="DecodeIsolation.Classifier"/>); null for Glide's own JPEG and managed decoders. PDFs and Shell calls are counted
+    /// through their own journal kinds, not here.
+    /// </summary>
+    public static DecodeEngine? EngineFor(string path) => RouteFor(path) switch
+    {
+        ThumbnailRoute.Provider => DecodeEngine.Codec,
+        ThumbnailRoute.Wic or ThumbnailRoute.NativeBridge => DecodeEngine.Wic,
+        ThumbnailRoute.BuiltIn when path.EndsWith(".dds", StringComparison.OrdinalIgnoreCase) => DecodeEngine.Wic,
+        ThumbnailRoute.Svg => DecodeEngine.Svg,
+        _ => null,
+    };
+
     /// <summary>True for the JPEG family the native JPEG thumbnail reads (the viewer's own <c>IsJpegPath</c> is narrower on purpose).</summary>
     public static bool IsJpegFamily(string? path)
     {

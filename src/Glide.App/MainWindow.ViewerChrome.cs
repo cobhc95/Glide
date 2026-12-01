@@ -466,10 +466,30 @@ public partial class MainWindow
         if (HasOpenPopupWindow(hwnd)) return;
         try
         {
-            Platform.Native.User32.SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0,
+            // Never above another always-on-top Glide window that is above this one: two Overlays used to swap places on every
+            // tick (flashing where they overlap). Only foreign windows are climbed over (TopmostZOrder).
+            if (ResolveTopmostInsertAfter(hwnd) is not { } insertAfter) return;
+            Platform.Native.User32.SetWindowPos(hwnd, insertAfter, 0, 0, 0, 0,
                 SwpNoMove | SwpNoSize | SwpNoActivate | SwpNoOwnerZOrder | SwpNoSendChanging);
         }
         catch { /* z-order change failed; the window keeps its current order */ }
+    }
+
+    private const uint GwHwndPrev = 3;
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+
+    private IntPtr? ResolveTopmostInsertAfter(IntPtr hwnd)
+    {
+        const int GwlExStyle = -20, WsExTopmost = 0x8;
+        bool IsTopmost(IntPtr h) => (GetWindowLongExStyle(h, GwlExStyle) & WsExTopmost) != 0;
+        // A window that lost its topmost style goes back to the top band first.
+        if (!IsTopmost(hwnd)) return Platform.TopmostZOrder.HwndTopmost;
+        var others = new HashSet<IntPtr>();
+        foreach (var window in GlideWindowRegistry.Snapshot())
+            if (!ReferenceEquals(window, this) && window.TryGetPlatformHandle()?.Handle is { } other && other != IntPtr.Zero) others.Add(other);
+        if (others.Count == 0) return Platform.TopmostZOrder.HwndTopmost;
+        return Platform.TopmostZOrder.ResolveInsertAfter(hwnd, h => GetWindow(h, GwHwndPrev), IsWindowVisible,
+            h => others.Contains(h) && IsTopmost(h));
     }
 
 

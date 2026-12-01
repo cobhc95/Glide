@@ -878,6 +878,8 @@ public partial class MainWindow
         // 5.2.6 (issue #7): thumbnails are being made: make sure the native crash capture is still the process's unhandled-exception
         // filter (cheap, at most every 2 s; crash.log notes it once if something had replaced it).
         NativeProcessSupport.ReassertCrashCapture();
+        // 5.2.7 (issue #7): the separate decode process (PDFs, the Windows Shell) is started in the background, not by the first tile.
+        if (DecodeIsolation.Mode != DecodeIsolationMode.Off) DecodeWorkerClient.Shared.Prewarm();
         var wholeFolder = _settings.ThumbnailPrepareFolder && _browserThumbnails.MemoryCache is not null;
         if (ThumbnailDiskCache.Current is null && !wholeFolder) return;
         var mode = _browserViewMode;

@@ -284,6 +284,7 @@ public partial class MainWindow : Window
         // composition surface into an opaque/redirection path and makes PNG alpha appear grey
         // when Whole-App Overlay is enabled later.
         Background = Brushes.Transparent;
+        ApplyMainRootBackground();
         _startupSettingsBaseline = _settings.CloneState();
         // XAML can raise ComboBox.SelectionChanged while InitializeComponent is still constructing
         // named controls. Explorer handlers must not touch the partially-built visual tree.
@@ -895,6 +896,7 @@ public partial class MainWindow : Window
             GlidePerformanceTrace.Mark("opened_call_complete_startup_start");
             await CompleteOpenedStartupAsync(explicitStartupPaths);
             GlidePerformanceTrace.Mark("opened_call_complete_startup_end");
+            ScheduleDecodeIsolationNotice(); // 5.2.7 (GitHub issue #7): crash-loop protection notice, when this start set one
 
             // Setting Avalonia's WindowState before the HWND is shown can make the client area
             // occupy the screen while Windows still considers the HWND restored. Reassert the

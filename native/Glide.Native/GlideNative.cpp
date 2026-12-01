@@ -35,6 +35,197 @@ static bool WithinDecodeCap(std::uint64_t width, std::uint64_t height)
     return width > 0 && height > 0 && width <= 65536 && height <= 65536 && width * height <= GlideMaxDecodePixels;
 }
 
+// ---- 5.2.7 (GitHub issue #7): WIC decoders from Microsoft only, never a third-party codec in Glide's process.
+// CreateDecoderFromFilename(path, nullptr, ...) asks EVERY installed WIC codec whose byte pattern matches the file, and the first one
+// that accepts it is loaded into Glide's process: a camera-raw pack, a PDF / PSD / "all formats" codec pack, a Store extension of
+// another vendor. Passing GUID_VendorMicrosoft as the vendor is only a preference: WIC still falls back to the others. Every decoder
+// here is chosen by Glide instead:
+// - GlideWicInbox: only the decoders built into Windows (WindowsCodecs.dll: JPEG, PNG, GIF, BMP, TIFF, ICO, JPEG XR, DDS, DNG), by
+//   their fixed CLSIDs, each checked to report the Microsoft vendor. Explorer thumbnails, size probes, band decoders, the metadata
+//   copy of a save.
+// - GlideWicMicrosoft: the built-in ones first, then any other decoder whose vendor is Microsoft (the HEIF / AVIF, WebP, Raw Image
+//   and JPEG XL extensions from the Store). Only the viewer's decodes use it (a format Glide's own decoders could not read); the
+//   managed side runs those under NativeCodecProvider.DecodeGate.
+// The component registry is read without loading any codec DLL; only the decoder that matches and is allowed is instantiated.
+enum GlideWicPolicy : int { GlideWicInbox = 0, GlideWicMicrosoft = 1 };
+
+// 5.2.6 / 5.2.7: a PDF never reaches WIC or the Shell from this bridge (the managed side refuses it too; this is the second wall).
+static bool GlideIsPdfPath(const wchar_t* path)
+{
+    if (!path) return false;
+    const auto length = std::wcslen(path);
+    return length >= 5 && _wcsicmp(path + length - 4, L".pdf") == 0;
+}
+
+namespace
+{
+const CLSID* const kGlideInboxDecoders[] = {
+    &CLSID_WICJpegDecoder, &CLSID_WICPngDecoder, &CLSID_WICGifDecoder, &CLSID_WICBmpDecoder, &CLSID_WICTiffDecoder,
+    &CLSID_WICIcoDecoder, &CLSID_WICWmpDecoder, &CLSID_WICDdsDecoder, &CLSID_WICAdngDecoder,
+};
+constexpr int kGlideInboxCount = static_cast<int>(sizeof(kGlideInboxDecoders) / sizeof(kGlideInboxDecoders[0]));
+
+// The built-in decoder the first bytes point at (tried first), or -1.
+int SniffInboxDecoder(IStream* stream)
+{
+    BYTE head[8]{};
+    ULONG read = 0;
+    LARGE_INTEGER zero{};
+    if (FAILED(stream->Seek(zero, STREAM_SEEK_SET, nullptr)) || FAILED(stream->Read(head, sizeof(head), &read)) || read < 4) return -1;
+    if (head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF) return 0;
+    if (head[0] == 0x89 && head[1] == 'P' && head[2] == 'N' && head[3] == 'G') return 1;
+    if (head[0] == 'G' && head[1] == 'I' && head[2] == 'F' && head[3] == '8') return 2;
+    if (head[0] == 'B' && head[1] == 'M') return 3;
+    if (head[0] == 'I' && head[1] == 'I' && head[2] == 0xBC) return 6; // JPEG XR before TIFF ("II" too)
+    if ((head[0] == 'I' && head[1] == 'I' && head[2] == 42 && head[3] == 0) || (head[0] == 'M' && head[1] == 'M' && head[2] == 0 && head[3] == 42)) return 4;
+    if (head[0] == 0 && head[1] == 0 && head[2] == 1 && head[3] == 0) return 5;
+    if (head[0] == 'D' && head[1] == 'D' && head[2] == 'S' && head[3] == ' ') return 7;
+    return -1;
+}
+
+bool IsInboxDecoder(const CLSID& clsid)
+{
+    for (const CLSID* inbox : kGlideInboxDecoders) if (IsEqualCLSID(clsid, *inbox)) return true;
+    return false;
+}
+
+// Instantiates the decoder `info` describes when its vendor is Microsoft and its pattern matches, and initialises it on `stream`.
+HRESULT TryMicrosoftDecoder(IWICBitmapDecoderInfo* info, IStream* stream, IWICBitmapDecoder** decoder)
+{
+    GUID vendor{};
+    if (FAILED(info->GetVendorGUID(&vendor)) || !IsEqualGUID(vendor, GUID_VendorMicrosoft)) return WINCODEC_ERR_COMPONENTNOTFOUND;
+    LARGE_INTEGER zero{};
+    BOOL matches = FALSE;
+    if (FAILED(stream->Seek(zero, STREAM_SEEK_SET, nullptr)) || FAILED(info->MatchesPattern(stream, &matches)) || !matches)
+        return WINCODEC_ERR_COMPONENTNOTFOUND;
+    IWICBitmapDecoder* candidate = nullptr;
+    HRESULT hr = info->CreateInstance(&candidate);
+    if (SUCCEEDED(hr) && !candidate) hr = E_FAIL;
+    if (SUCCEEDED(hr)) hr = stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+    if (SUCCEEDED(hr)) hr = candidate->Initialize(stream, WICDecodeMetadataCacheOnDemand);
+    if (FAILED(hr)) { if (candidate) candidate->Release(); return hr; }
+    *decoder = candidate;
+    return S_OK;
+}
+
+HRESULT TryDecoderClsid(IWICImagingFactory* factory, const CLSID& clsid, IStream* stream, IWICBitmapDecoder** decoder)
+{
+    IWICComponentInfo* component = nullptr;
+    IWICBitmapDecoderInfo* info = nullptr;
+    HRESULT hr = factory->CreateComponentInfo(clsid, &component);
+    if (SUCCEEDED(hr) && !component) hr = E_FAIL;
+    if (SUCCEEDED(hr)) hr = component->QueryInterface(IID_PPV_ARGS(&info));
+    if (SUCCEEDED(hr) && info) hr = TryMicrosoftDecoder(info, stream, decoder);
+    if (info) info->Release();
+    if (component) component->Release();
+    return hr;
+}
+} // namespace
+
+// The WIC decoder for `stream` under `policy` (see above). WINCODEC_ERR_COMPONENTNOTFOUND when no allowed decoder accepts it.
+// 5.2.7 (review): what the file name says about the container. Camera RAW files (CR2, NEF, ARW, PEF, ORF, RW2, SR2 ...) are TIFF
+// containers whose first page is a small preview: the built-in TIFF decoder would "decode" that preview as the picture.
+enum GlideWicName : int { GlideWicNameOther = 0, GlideWicNameDng = 1, GlideWicNameCameraRaw = 2 };
+
+static int GlideWicNameKind(const wchar_t* path)
+{
+    if (!path) return GlideWicNameOther;
+    const wchar_t* dot = wcsrchr(path, L'.');
+    if (!dot || wcschr(dot, L'\\') || wcschr(dot, L'/')) return GlideWicNameOther;
+    if (_wcsicmp(dot, L".dng") == 0) return GlideWicNameDng;
+    static const wchar_t* const kRaw[] = { L".cr2", L".cr3", L".crw", L".nef", L".nrw", L".arw", L".srf", L".sr2", L".pef", L".ptx", L".orf",
+                                           L".rw2", L".rwl", L".raf", L".dcr", L".kdc", L".k25", L".mrw", L".erf", L".3fr", L".mef", L".mos",
+                                           L".srw", L".x3f", L".iiq", L".raw", L".fff", L".cap", L".eip", L".gpr", L".bay", L".dcs", L".drf" };
+    for (const wchar_t* raw : kRaw) if (_wcsicmp(dot, raw) == 0) return GlideWicNameCameraRaw;
+    return GlideWicNameOther;
+}
+
+static HRESULT TryOtherMicrosoftDecoders(IWICImagingFactory* factory, IStream* stream, IWICBitmapDecoder** decoder);
+
+static HRESULT GlideWicCreateDecoderFromStream(IWICImagingFactory* factory, IStream* stream, int policy, IWICBitmapDecoder** decoder,
+                                               int nameKind = GlideWicNameOther)
+{
+    if (!factory || !stream || !decoder) return E_INVALIDARG;
+    *decoder = nullptr;
+    // A camera RAW file: only Microsoft's Raw Image Extension (or another Microsoft RAW decoder) reads the picture; built-in decoders
+    // never get it (thumbnails and probes then use Glide's own RAW reader, which picks the embedded preview that fits).
+    if (nameKind == GlideWicNameCameraRaw)
+        return policy == GlideWicMicrosoft ? TryOtherMicrosoftDecoders(factory, stream, decoder) : WINCODEC_ERR_COMPONENTNOTFOUND;
+    // A .dng is a TIFF container: Windows' DNG decoder first, so the picture (not the TIFF preview page) is decoded, as before.
+    const int first = nameKind == GlideWicNameDng ? kGlideInboxCount - 1 : SniffInboxDecoder(stream);
+    if (first >= 0 && SUCCEEDED(TryDecoderClsid(factory, *kGlideInboxDecoders[first], stream, decoder))) return S_OK;
+    for (int i = 0; i < kGlideInboxCount; ++i)
+        if (i != first && SUCCEEDED(TryDecoderClsid(factory, *kGlideInboxDecoders[i], stream, decoder))) return S_OK;
+    if (policy != GlideWicMicrosoft) return WINCODEC_ERR_COMPONENTNOTFOUND;
+    return TryOtherMicrosoftDecoders(factory, stream, decoder);
+}
+
+// Microsoft's decoders that are not built in (the Store extensions: HEIF / AVIF, WebP, Raw Image Extension, JPEG XL); never another vendor's.
+static HRESULT TryOtherMicrosoftDecoders(IWICImagingFactory* factory, IStream* stream, IWICBitmapDecoder** decoder)
+{
+
+    IEnumUnknown* components = nullptr;
+    if (FAILED(factory->CreateComponentEnumerator(WICDecoder, WICComponentEnumerateDefault, &components)) || !components)
+        return WINCODEC_ERR_COMPONENTNOTFOUND;
+    HRESULT result = WINCODEC_ERR_COMPONENTNOTFOUND;
+    IUnknown* item = nullptr;
+    ULONG fetched = 0;
+    while (result != S_OK && components->Next(1, &item, &fetched) == S_OK && item)
+    {
+        IWICBitmapDecoderInfo* info = nullptr;
+        CLSID clsid{};
+        if (SUCCEEDED(item->QueryInterface(IID_PPV_ARGS(&info))) && info && SUCCEEDED(info->GetCLSID(&clsid)) && !IsInboxDecoder(clsid) &&
+            SUCCEEDED(TryMicrosoftDecoder(info, stream, decoder)))
+            result = S_OK;
+        if (info) info->Release();
+        item->Release();
+        item = nullptr;
+    }
+    components->Release();
+    return result;
+}
+
+// Same for a file (opened the way CreateDecoderFromFilename opens it: an IWICStream on the file, read access).
+static HRESULT GlideWicCreateDecoder(IWICImagingFactory* factory, const wchar_t* path, int policy, IWICBitmapDecoder** decoder)
+{
+    if (!factory || !path || !decoder) return E_INVALIDARG;
+    *decoder = nullptr;
+    IWICStream* stream = nullptr;
+    HRESULT hr = factory->CreateStream(&stream);
+    if (SUCCEEDED(hr) && !stream) hr = E_FAIL;
+    if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(path, GENERIC_READ);
+    if (SUCCEEDED(hr)) hr = GlideWicCreateDecoderFromStream(factory, stream, policy, decoder, GlideWicNameKind(path));
+    if (stream) stream->Release(); // the decoder holds its own reference
+    return hr;
+}
+
+// Tests: which decoder Glide's WIC selection picks for `path` (1 = a built-in one, 2 = another Microsoft one, 0 = none), and its CLSID.
+extern "C" __declspec(dllexport) int __cdecl GlideWicSelectDecoderW(const wchar_t* path, int policy, GUID* clsid)
+{
+    if (clsid) *clsid = GUID{};
+    const HRESULT init = GlideCoInitializeMta();
+    const bool mustUninit = SUCCEEDED(init);
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE) return 0;
+    IWICImagingFactory* factory = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapDecoderInfo* info = nullptr;
+    int result = 0;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    if (SUCCEEDED(hr)) hr = GlideWicCreateDecoder(factory, path, policy, &decoder);
+    if (SUCCEEDED(hr)) hr = decoder->GetDecoderInfo(&info);
+    CLSID chosen{};
+    if (SUCCEEDED(hr) && info && SUCCEEDED(info->GetCLSID(&chosen)))
+    {
+        if (clsid) *clsid = chosen;
+        result = IsInboxDecoder(chosen) ? 1 : 2;
+    }
+    if (info) info->Release();
+    if (decoder) decoder->Release();
+    if (factory) factory->Release();
+    if (mustUninit) CoUninitialize();
+    return result;
+}
+
 // Lets the managed side (and tests) confirm the loaded bridge enforces the cap.
 extern "C" __declspec(dllexport) std::uint64_t __cdecl GlideGetMaxDecodePixels()
 {
@@ -156,8 +347,7 @@ static int GlideProbeImageWUnguarded(const wchar_t* path, GlideImageInfo* info)
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                   IID_PPV_ARGS(&factory));
     if (SUCCEEDED(hr))
-        hr = factory->CreateDecoderFromFilename(path, nullptr, GENERIC_READ,
-                                                WICDecodeMetadataCacheOnDemand, &decoder);
+        hr = GlideWicCreateDecoder(factory, path, GlideWicInbox, &decoder); // 5.2.7: built-in decoders only
 
     UINT frameCount = 0;
     if (SUCCEEDED(hr)) hr = decoder->GetFrameCount(&frameCount);
@@ -406,7 +596,8 @@ static bool TryDecoderNativePreview(IWICBitmapFrameDecode* frame, UINT requested
 }
 
 static int DecodeImageBoundedW(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight,
-                               bool stagedProgressivePreview, bool progressiveColourFirst, GlideDecodedImage* image)
+                               bool stagedProgressivePreview, bool progressiveColourFirst, GlideDecodedImage* image,
+                               int wicPolicy = GlideWicMicrosoft)
 {
     if (!path || !image) return 0;
     *image = {};
@@ -448,10 +639,10 @@ static int DecodeImageBoundedW(const wchar_t* path, std::uint32_t maxWidth, std:
                                   IID_PPV_ARGS(&factory));
     // Metadata-on-demand matches the accepted legacy fast path. Metadata-on-load forces work Glide
     // does not need before first paint and was a measurable architectural regression in Glide 2.x.
-    if (SUCCEEDED(hr)) hr = factory->CreateDecoderFromFilename(path, nullptr, GENERIC_READ,
-                                                               WICDecodeMetadataCacheOnDemand, &decoder);
+    // 5.2.7: Microsoft's decoders only (the viewer: built-in, then Microsoft's Store extensions; thumbnails: built-in only).
+    if (SUCCEEDED(hr)) hr = GlideWicCreateDecoder(factory, path, wicPolicy, &decoder);
     if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, &frame);
-    if (SUCCEEDED(hr) && !frame) hr = E_FAIL; // a third-party codec may succeed without a frame
+    if (SUCCEEDED(hr) && !frame) hr = E_FAIL; // a decoder may succeed without a frame
     UINT width = 0, height = 0;
     if (SUCCEEDED(hr)) hr = frame->GetSize(&width, &height);
     const auto orientation = ReadOrientation(frame);
@@ -633,8 +824,11 @@ static void OrientIntoSurface(const std::uint8_t* source, std::uint32_t width, s
     }
     catch (...) { } // a thread could not start: the remaining rows run below
     const std::uint32_t done = static_cast<std::uint32_t>(workers.size()) + 1;
-    band(0, std::min(height, rows));
+    // 5.2.7: the caller's share under the guard as well, so the join always runs (GlideCallerShare, GlideGuard.h).
+    GlideCallerShare share;
+    share.Run(band, 0u, std::min(height, rows));
     for (auto& w : workers) w.join();
+    share.Finish(&helpers);
     if (done * rows < height) band(done * rows, height);
 }
 
@@ -669,9 +863,9 @@ static bool CopyBandsParallel(const wchar_t* path, IWICFormatConverter* firstBan
         IWICFormatConverter* converter = nullptr;
         HRESULT hr = (FAILED(init) && init != RPC_E_CHANGED_MODE) ? init : S_OK;
         if (SUCCEEDED(hr)) hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-        if (SUCCEEDED(hr)) hr = factory->CreateDecoderFromFilename(path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
+        if (SUCCEEDED(hr)) hr = GlideWicCreateDecoder(factory, path, GlideWicInbox, &decoder); // 5.2.7: TIFF / BMP bands, built-in
         if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, &frame);
-        if (SUCCEEDED(hr) && !frame) hr = E_FAIL; // a third-party codec may succeed without a frame
+        if (SUCCEEDED(hr) && !frame) hr = E_FAIL; // a decoder may succeed without a frame
         UINT w = 0, h = 0;
         if (SUCCEEDED(hr)) hr = frame->GetSize(&w, &h);
         if (SUCCEEDED(hr) && (w != width || h != height)) hr = E_FAIL; // the file changed under us
@@ -692,8 +886,10 @@ static bool CopyBandsParallel(const wchar_t* path, IWICFormatConverter* firstBan
             workers.emplace_back([&decodeBand, &ok](unsigned b) { if (!GlideGuardedCall(decodeBand, b)) ok = false; }, band);
     }
     catch (...) { ok = false; } // a thread could not start: finish what started, then fall back
-    decodeBand(0);
+    GlideCallerShare share; // 5.2.7: the join always runs (GlideGuard.h)
+    share.Run(decodeBand, 0u);
     for (auto& worker : workers) worker.join();
+    share.Finish(&helpers);
     return ok;
 }
 
@@ -746,10 +942,9 @@ static int GlideDecodeImageIntoWUnguarded(const wchar_t* path, GlideSurfaceAlloc
     int result = 0;
 
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-    if (SUCCEEDED(hr)) hr = factory->CreateDecoderFromFilename(path, nullptr, GENERIC_READ,
-                                                               WICDecodeMetadataCacheOnDemand, &decoder);
+    if (SUCCEEDED(hr)) hr = GlideWicCreateDecoder(factory, path, GlideWicMicrosoft, &decoder); // 5.2.7: Microsoft's decoders only
     if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, &frame);
-    if (SUCCEEDED(hr) && !frame) hr = E_FAIL; // a third-party codec may succeed without a frame
+    if (SUCCEEDED(hr) && !frame) hr = E_FAIL; // a decoder may succeed without a frame
     UINT width = 0, height = 0;
     if (SUCCEEDED(hr)) hr = frame->GetSize(&width, &height);
     std::uint16_t orientation = 1;
@@ -954,9 +1149,9 @@ static bool DecodeBoxBand(const wchar_t* path, UINT width, UINT height, std::uin
     IWICFormatConverter* converter = nullptr;
     HRESULT hr = (FAILED(init) && init != RPC_E_CHANGED_MODE) ? init : S_OK;
     if (SUCCEEDED(hr)) hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-    if (SUCCEEDED(hr)) hr = factory->CreateDecoderFromFilename(path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
+    if (SUCCEEDED(hr)) hr = GlideWicCreateDecoder(factory, path, GlideWicInbox, &decoder); // 5.2.7: built-in decoders only
     if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, &frame);
-    if (SUCCEEDED(hr) && !frame) hr = E_FAIL; // a third-party codec may succeed without a frame
+    if (SUCCEEDED(hr) && !frame) hr = E_FAIL; // a decoder may succeed without a frame
     UINT w = 0, h = 0;
     if (SUCCEEDED(hr)) hr = frame->GetSize(&w, &h);
     if (SUCCEEDED(hr) && (w != width || h != height)) hr = E_FAIL; // the file changed under us
@@ -1034,8 +1229,11 @@ static bool DecodeBandedBoxReduced(const wchar_t* path, UINT width, UINT height,
     std::vector<std::thread> workers;
     try { for (unsigned band = 1; band < bands; ++band) workers.emplace_back([&run, &ok](unsigned b) { if (!GlideGuardedCall(run, b)) ok = false; }, band); }
     catch (...) { ok = false; }
-    run(0);
+    GlideCallerShare share; // 5.2.7: the join always runs (GlideGuard.h)
+    share.Run(run, 0u);
     for (auto& worker : workers) worker.join();
+    if (!share.Ok()) CoTaskMemFree(out);
+    share.Finish(&helpers);
     if (!ok) { CoTaskMemFree(out); return false; }
     image->width = outWidth;
     image->height = outHeight;
@@ -1079,7 +1277,8 @@ static bool TryEmbeddedThumbnail(IWICImagingFactory* factory, IWICBitmapFrameDec
     return ok;
 }
 
-static int DecodeThumbnailWic(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image)
+static int DecodeThumbnailWic(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image,
+                              int wicPolicy = GlideWicInbox)
 {
     const HRESULT init = GlideCoInitializeMta();
     const bool mustUninit = SUCCEEDED(init);
@@ -1088,9 +1287,11 @@ static int DecodeThumbnailWic(const wchar_t* path, std::uint32_t maxWidth, std::
     IWICBitmapDecoder* decoder = nullptr;
     IWICBitmapFrameDecode* frame = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-    if (SUCCEEDED(hr)) hr = factory->CreateDecoderFromFilename(path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
+    // 5.2.7: Explorer thumbnails in Glide's process use Windows' built-in decoders only; in the decode process Microsoft's Store
+    // codecs too (wicPolicy). Never a codec another vendor installed.
+    if (SUCCEEDED(hr)) hr = GlideWicCreateDecoder(factory, path, wicPolicy, &decoder);
     if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, &frame);
-    if (SUCCEEDED(hr) && !frame) hr = E_FAIL; // a third-party codec may succeed without a frame
+    if (SUCCEEDED(hr) && !frame) hr = E_FAIL; // a decoder may succeed without a frame
     UINT width = 0, height = 0;
     if (SUCCEEDED(hr)) hr = frame->GetSize(&width, &height);
     if (SUCCEEDED(hr) && !WithinDecodeCap(width, height)) hr = E_INVALIDARG;
@@ -1140,14 +1341,15 @@ static int DecodeThumbnailWic(const wchar_t* path, std::uint32_t maxWidth, std::
     if (FAILED(hr)) { *image = {}; return 0; }
     // Generic path: the bounded decode (orientation applied), then the exact fit.
     *image = {};
-    if (!DecodeImageBoundedW(path, maxWidth, maxHeight, false, true, image)) { *image = {}; return 0; }
+    if (!DecodeImageBoundedW(path, maxWidth, maxHeight, false, true, image, wicPolicy)) { *image = {}; return 0; }
     AreaAverageToBox(image, maxWidth, maxHeight);
     return 1;
 }
 
 // Explorer tab thumbnails, every format: JPEG (libjpeg-turbo), WebP (libwebp scaled decode) and the WIC route above.
 // 0 = not handled here (the caller uses its general decoder).
-static int GlideDecodeThumbnailWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image);
+static int GlideDecodeThumbnailWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image,
+                                          int wicPolicy = GlideWicInbox);
 
 // 5.2.4: runs under the fault guard (GlideGuard.h).
 extern "C" __declspec(dllexport) int __cdecl GlideDecodeThumbnailW(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image)
@@ -1155,7 +1357,16 @@ extern "C" __declspec(dllexport) int __cdecl GlideDecodeThumbnailW(const wchar_t
     return GLIDE_GUARDED(0, GlideDecodeThumbnailWUnguarded(path, maxWidth, maxHeight, image));
 }
 
-static int GlideDecodeThumbnailWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image)
+// 5.2.7 (review): the same with a WIC policy (the decode process passes GlideWicMicrosoft: it may run Microsoft's Store codecs too).
+extern "C" __declspec(dllexport) int __cdecl GlideDecodeThumbnailPolicyW(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight,
+                                                                        int wicPolicy, GlideDecodedImage* image)
+{
+    const int policy = wicPolicy == GlideWicMicrosoft ? GlideWicMicrosoft : GlideWicInbox;
+    return GLIDE_GUARDED(0, GlideDecodeThumbnailWUnguarded(path, maxWidth, maxHeight, image, policy));
+}
+
+static int GlideDecodeThumbnailWUnguarded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, GlideDecodedImage* image,
+                                          int wicPolicy)
 {
     if (!path || !image || maxWidth == 0 || maxHeight == 0) return 0;
     *image = {};
@@ -1169,7 +1380,7 @@ static int GlideDecodeThumbnailWUnguarded(const wchar_t* path, std::uint32_t max
             *image = {};
         }
         if (GlideIsWebpPath(path)) return GlideWebpDecodeBounded(path, maxWidth, maxHeight, true, image) ? 1 : 0;
-        return DecodeThumbnailWic(path, maxWidth, maxHeight, image);
+        return DecodeThumbnailWic(path, maxWidth, maxHeight, image, wicPolicy);
     }
     catch (...) { *image = {}; return 0; } // std::bad_alloc from a vector must not cross the C boundary
 }
@@ -1184,6 +1395,8 @@ static int DecodeShellPreviewBoundedW(const wchar_t* path, std::uint32_t maxWidt
 {
     if (!path || !image) return 0;
     *image = {};
+    if (GlideIsPdfPath(path)) return 0; // 5.2.7: the native wall behind ShellThumbnailHandlers.ShellAllowed (a PDF handler in Glide's process)
+    GlideActivityScope activity(GlideStageShell, GlideRouteNone); // 5.2.7 (review): crash lines name the stage
     maxWidth = std::clamp<std::uint32_t>(maxWidth ? maxWidth : 2048u, 64u, 8192u);
     maxHeight = std::clamp<std::uint32_t>(maxHeight ? maxHeight : 2048u, 64u, 8192u);
 
@@ -1433,7 +1646,9 @@ namespace
     {
         ComPtr<IWICBitmapDecoder> decoder;
         ComPtr<IWICBitmapFrameDecode> source;
-        if (FAILED(factory->CreateDecoderFromFilename(sourcePath, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) ||
+        // 5.2.7: Microsoft's decoders only, and never a PDF (no Microsoft WIC decoder reads one; any PDF codec is somebody else's).
+        if (GlideIsPdfPath(sourcePath) ||
+            FAILED(GlideWicCreateDecoder(factory, sourcePath, GlideWicMicrosoft, &decoder)) ||
             FAILED(decoder->GetFrame(0, &source)) || !source)
             return;
 
@@ -1701,7 +1916,19 @@ namespace
 // Encodes a premultiplied BGRA image. With `path` the result is written to that file; with a null path it is
 // returned in *outData/*outSize (free with GlideFreeImageBuffer). `metadataSource` (optional) is the original
 // file whose ICC profile / EXIF / XMP are carried over according to `flags`. Returns 1 on success.
+static int GlideEncodeImage2WUnguarded(const wchar_t* path,
+    std::uint32_t width, std::uint32_t height, std::uint32_t stride, const void* pixels, std::uint32_t format,
+    float quality, std::uint32_t flags, const wchar_t* metadataSource, void** outData, std::uint64_t* outSize);
+
+// 5.2.7 (issue #7): under the fault guard like every other export that reads a user's file (the metadata source is decoded).
 extern "C" __declspec(dllexport) int __cdecl GlideEncodeImage2W(const wchar_t* path,
+    std::uint32_t width, std::uint32_t height, std::uint32_t stride, const void* pixels, std::uint32_t format,
+    float quality, std::uint32_t flags, const wchar_t* metadataSource, void** outData, std::uint64_t* outSize)
+{
+    return GLIDE_GUARDED(0, GlideEncodeImage2WUnguarded(path, width, height, stride, pixels, format, quality, flags, metadataSource, outData, outSize));
+}
+
+static int GlideEncodeImage2WUnguarded(const wchar_t* path,
     std::uint32_t width, std::uint32_t height, std::uint32_t stride, const void* pixels, std::uint32_t format,
     float quality, std::uint32_t flags, const wchar_t* metadataSource, void** outData, std::uint64_t* outSize)
 {

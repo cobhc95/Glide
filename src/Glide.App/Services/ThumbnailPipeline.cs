@@ -230,7 +230,7 @@ internal sealed class ThumbnailPipeline : IThumbnailPipeline
             }
             // 5.2.0: not for a JPEG read into memory: the shell probe costs 35 - 60 ms per file in a real folder, Glide's own decode of
             // the bytes 10 - 20 ms (a 45 MP progressive file through the DC-only reader), so the probe only delayed those tiles.
-            if (UseWindowsCache && WantsWindowsCache(request.Path, plan))
+            if (UseWindowsCache && WantsWindowsCache(request.Path, plan, realShell: WindowsCacheProbe is null))
             {
                 started = Stopwatch.GetTimestamp();
                 Bitmap? shell = null;
@@ -283,11 +283,14 @@ internal sealed class ThumbnailPipeline : IThumbnailPipeline
     /// bounded number at once) and keeps the result in its own disk cache. A folder of new PDFs (issue #7: a batch of PDFs moved in)
     /// is not in Windows' cache anyway, so the probe was pure cost there.
     /// </summary>
-    internal static bool WantsWindowsCache(string path, ThumbnailIoPlan plan)
+    internal static bool WantsWindowsCache(string path, ThumbnailIoPlan plan, bool realShell = true)
     {
         var route = ThumbnailRoutes.RouteFor(path);
         if (route is ThumbnailRoute.None or ThumbnailRoute.Pdf) return false;
-        return !(plan == ThumbnailIoPlan.Bytes && route == ThumbnailRoute.Jpeg);
+        if (plan == ThumbnailIoPlan.Bytes && route == ThumbnailRoute.Jpeg) return false;
+        // 5.2.7 (GitHub issue #7): the Shell runs in the separate decode process; never in Glide's own process for a format Glide decodes
+        // itself (every format here), so with the decode process off or unavailable the shortcut is simply skipped.
+        return !realShell || NativeImageDecoder.ShellRouteFor(path) == DecodeRoute.Worker; // a test probe is not the Shell
     }
 
     /// <summary>
@@ -311,7 +314,8 @@ internal sealed class ThumbnailPipeline : IThumbnailPipeline
     /// <summary>Windows' thumbnail cache only (never extracts): the cached picture scaled into a square box of the tile width.</summary>
     internal static Bitmap? ProbeWindowsCache(string path, int width)
     {
-        using var crashGuard = DecodeCrashGuard.Enter(path, "shell");
+        // 5.2.7: journaled as "shell" only when the Shell runs in this process (crash-loop protection counts that engine).
+        using var crashGuard = DecodeCrashGuard.Enter(path, NativeImageDecoder.ShellRouteFor(path) == DecodeRoute.Worker ? "worker" : "shell");
         if (crashGuard.Skip) return null;
         return NativeImageDecoder.TryDecodeShellCachedBounded(path.Replace('/', '\\'), width, width, out var bitmap) ? bitmap : null; // the shell wants backslashes
     }

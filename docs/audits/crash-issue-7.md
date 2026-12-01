@@ -232,3 +232,225 @@ installer script, not by installing.
   `%LOCALAPPDATA%\Glide\crash-dumps\wer` (Windows' own dumps, also of a crash no handler inside Glide could see).
 - If it still crashes: the same folder with `setx GLIDE_PDF_MODE perrender`, then `stream`, then `off` (restart Glide after each), and
   which of them crash.
+
+## 5.2.7: the call stack in crash.log
+
+The 5.2.5 crash.log from the reporter showed the process dying on Windows thread-pool threads Glide does not own
+(`code=0xC0000002 ... KERNELBASE.dll+0x25369 ours=no start=ntdll.dll`, then `code=0xC0000005 address=0x000000000000000D ... access=execute
+target=0x000000000000000D ours=no start=ntdll.dll`): something called through a garbage function pointer (0xD) on a pool thread. The
+reporter will not share the `.dmp` files (they carry file names). 5.2.7 puts the call path into crash.log itself, in a form that can be
+pasted publicly, and keeps the symbols of every release build so Glide's own frames map to source.
+
+### The stack line (`native/Glide.Native/GlideCrashCapture.cpp`)
+
+Every entry the crashing thread writes (`native_unhandled_exception`, `first_chance_fault`, `first_chance_fault_guarded`,
+`pdf_engine_fault_recovered`) has a third line; `native_crash_details` (the reporter thread's line for the same fault) does not repeat it:
+
+```
+stack=0x1D149DB0000,Glide.Native.dll+0x7E516,0x7FFB82DD4C0E,...,kernel32.dll+0x2DDA7,ntdll.dll+0xC9C5C scan=Glide.Native.dll+0x7E440,coreclr.dll+0x421F7,... modules=Glide.Native.dll@6B0DD2CB:10D000,coreclr.dll@6ADAEE43:47A000,...
+```
+
+- `stack=`: up to 32 frames unwound from the exception's CONTEXT (`RtlLookupFunctionEntry` + `RtlVirtualUnwind` on a copy). An
+  instruction pointer without unwind info (a leaf function, or execution at 0xD) is treated as a leaf: its return address is read from
+  `[Rsp]`, so a call through a bad pointer shows the bad address first and the CALLER second. The walk stops at a zero instruction
+  pointer, a non-increasing Rsp or an Rsp outside the thread's stack (TEB `StackLimit` / `StackBase`). Frames in a module are
+  `module+0xOFFSET` (offset from the image base, i.e. an RVA); frames in no module (JIT code, freed memory) are raw `0xADDRESS`.
+- `scan=`: up to 16 values in the first 4 KB above the faulting Rsp that point into executable pages of a loaded module (return
+  addresses of frames the unwind could not reach, function pointers). Useful when `stack=` breaks off early.
+- `modules=`: once per module named in the line, `name@<PE TimeDateStamp>:<SizeOfImage>` (hex): the build of each module. For Windows
+  DLLs this is the symbol-server key; for Glide's own it matches `symbols\<version>\modules.txt`.
+- Bounded: at most ~2000 characters. Privacy: only module FILE names (no directory) of executable images, offsets and raw addresses;
+  no other memory contents, no paths. A file mapped as data or as an image resource (Explorer showing a user's `.exe` icon) is not
+  executable and is never named. `CrashCaptureChildProcessTests` asserts that no `\` or `/` and no folder name reaches crash.log.
+- Safe on the crashing thread: the line is built in a static buffer under a busy flag (a second fault at the same moment gets
+  `stack=busy`); module names come from `VirtualQuery` + `K32GetMappedFileNameW` (system calls: no loader lock, no allocation); every
+  read of stack or image memory is inside `__try`.
+
+### Reading a `stack=` line
+
+1. Find the build: the line's `modules=Glide.exe@<timestamp>:<size>` (and `Glide.Native.dll@...`) must equal the line for that binary
+   in `symbols\<version>\modules.txt`. Same version but other values means another build of that version: the offsets do not apply.
+2. Map the frames with the archived PDBs (no binary and no debugger needed; uses Windows' own `dbghelp.dll`):
+
+   ```
+   powershell -NoProfile -File tools\map-crash-stack.ps1 -Version 5.2.7 -Line "stack=... scan=... modules=..."
+   powershell -NoProfile -File tools\map-crash-stack.ps1 -Version 5.2.7 -LogFile <copy of crash.log>
+   ```
+
+   It prints `function+0xDISPLACEMENT (file:line)` for every `Glide.exe+0x...` / `Glide.Native.dll+0x...` frame (a frame after the
+   first is looked up at offset - 1, the call instruction), warns when the line's build differs from `modules.txt`, and prints other
+   modules' frames unchanged.
+3. Windows frames (`ntdll.dll`, `combase.dll`, `d3d10warp.dll`, `Windows.Data.Pdf.dll`, ...): their `@timestamp:size` is the key of the
+   Microsoft symbol server. With WinDbg / cdb (not installed on the developer PC; not tried here): open any dump, `.sympath srv*`
+   (plus `symbols\<version>` for Glide's), `.reload /f /i ntdll.dll=0x180000000,<size>` and `ln 0x180000000+<offset>`; the same works
+   for Glide.exe (`.reload /f /i Glide.exe=0x140000000,<size>` finds `Glide.pdb` by name in `symbols\<version>`).
+
+### Symbols: kept, never shipped (build.cmd, `tools/archive-symbols.ps1`)
+
+- Release builds of Glide.exe (`Glide.App.csproj` overrides `DebugType none` with `portable` for Release, so NativeAOT links with
+  `/DEBUG` and publishes the native `Glide.pdb`) and of Glide.Native.dll (CMake Release: `/Zi /FS`, `/DEBUG /INCREMENTAL:NO`, with
+  the existing `/OPT:REF /OPT:ICF`) produce PDBs. `/PDBALTPATH` records the PDB's file name only in each binary's debug directory (the
+  build folder holds the user name); `archive-symbols.ps1` fails the build if a binary names its PDB with a folder.
+- After the stage is complete, build.cmd runs `tools\archive-symbols.ps1`: it MOVES every `.pdb` out of `.artifacts\stage` into
+  `symbols\<version>\` (repo root, git-ignored), copies `Glide.Native.pdb` from the native build, and writes `modules.txt` (each
+  binary's PE timestamp, SizeOfImage, file size and PDB GUID / age). No binary is kept there (no runnable Glide.exe stays on disk).
+- No `.pdb` can ship: build.cmd fails when a `.pdb` is left in `.artifacts\stage` before the installer step (the portable files are
+  the same stage), `installer/Glide.iss` excludes `*.pdb`, and `tools/package-source.ps1` / `tools/release.ps1` skip `symbols/`.
+- Release flow: `tools/release.ps1` checks that `symbols\<version>\` holds `Glide.pdb`, `Glide.Native.pdb` and `modules.txt` (a
+  missing one stops `-Publish`). Keep that folder (back it up) for as long as the release is in use.
+- Size: the binaries only gain a debug-directory entry, which fits in the existing section padding. Measured for 5.2.7 (same source with and without symbols for the DLL; 5.2.6 as installed for the exe): Glide.exe 42,992,640 bytes (5.2.6: 42,992,640), Glide.Native.dll 1,060,352 bytes with and without `/Zi /DEBUG` (5.2.6: 1,053,184; the difference is the stack-line code).
+
+Tests (5.2.7): `CrashCaptureChildProcessTests` - for each of the three faults the entry has a `stack=` line with at least one
+`module+0x` frame and `modules=Glide.Native.dll@<timestamp>:<size>`; for the two calls into a bad address the first frame is the raw
+address and the first resolved frame, right after it, is the caller in the child's `Glide.Native.dll`; for the CreateThread fault
+the first frame is the faulting function in `Glide.Native.dll`; crash.log holds no `\`, no `/` and no temp-folder name.
+
+### Ask the reporter for (5.2.7)
+
+- The `stack=` lines from `%LOCALAPPDATA%\Glide\crash.log` (they hold only program names and offsets, no file names, and can be
+  pasted publicly). No dump files are needed.
+
+## 5.2.7: every remaining crash path, the separate decode process and crash-loop protection
+
+### What 5.2.5 showed on the reporter's PC
+
+- `native_unhandled_exception code=0xC0000005 address=0x000000000000000D module=none (not mapped) access=execute ... ours=no start=ntdll.dll`
+  and Event 1000 with fault offset `0xd`: a Windows thread-pool thread called through a freed or garbage function pointer / vtable.
+- 17 s earlier, `code=0xC0000002` (STATUS_NOT_IMPLEMENTED) raised with `RaiseException` (`KERNELBASE.dll+0x25369`) on another pool thread.
+- The journals listed up to 12 PDFs in flight, twice also 12 `.webp` thumbnails. "Thumbnails loaded at once" = 4 did not help.
+- It also crashed right after Glide was closed, and again seconds after a restart (the Explorer tab is restored at start-up).
+
+The fault is on a thread Glide does not own, so the code that freed or damaged the object ran earlier, possibly in another component.
+5.2.7 closes every path we could find that can leave such an object behind, moves the engines that run other people's code out of
+Glide's process (plan B), makes a call through a bad pointer end the process at the call (CFG) and keeps a crash from repeating.
+Line numbers are as of 5.2.6.
+
+### The paths and what changed
+
+| # | Path | Finding | Change (5.2.7) | Real risk? |
+|---|---|---|---|---|
+| 1 | Shutdown ("crashed right after closing") | `Program.cs` returned from `Main` (215-222): the runtime's exit, then every DLL's `DLL_PROCESS_DETACH` (Windows.Data.Pdf, d3d10warp / Direct2D, WIC, the Shell, Media Foundation, codec plug-ins, Glide.Native) while pool threads could still be finishing their work. With Speed Boost (on by default) closing the window does not end the process at all (`MainWindow.Sessions.cs` `EnterSpeedBoostStandby`): PDF / Shell work could keep running in the resident process | `ProcessShutdown.EndProcess` (`Glide.Imaging/ProcessShutdown.cs`, called by `Program.EndUiProcess`): stops new native work (`IsShuttingDown`: PDF renderer, Shell routes), ends the decode process, flushes the traces and the thumbnail cache's queued writes (settings / session / history / placement are already saved by the window's close path), records the clean exit in the decode journal and relaxes crash-loop protection, installs a `crash_during_shutdown` filter (`GlideNoteCleanExitRecorded`, `GlideGuard.cpp`, chained to the crash capture), then `TerminateProcess(self)`: no DLL unload code, no `CoUninitialize`, no `FreeLibrary`. Speed Boost standby ends the decode process | plausible |
+| 2 | Third-party WIC codecs in-process | Every WIC decoder in `GlideNative.cpp` (159 probe, 451 bounded, 672 bands, 749 decode-into, 957 box bands, 1091 thumbnails, 1436 metadata copy of a save) used `CreateDecoderFromFilename(path, nullptr, ...)`: every installed codec whose pattern matched was asked and the first that accepted the file was loaded into Glide (camera-raw packs, "all formats" packs, PDF codecs). `GlidePdf.cpp:739` passed `GUID_VendorMicrosoft`, which is only a preference. The save path's export (`GlideEncodeImage2W`) had no guard and decoded its metadata source with no PDF check | `GlideWicCreateDecoder` (`GlideNative.cpp`): Glide picks the decoder: Windows' built-in ones by CLSID (JPEG, PNG, GIF, BMP, TIFF, ICO, JPEG XR, DDS, DNG; sniffed one first), each checked for the Microsoft vendor, `MatchesPattern`, `CreateInstance`, `Initialize`; the viewer's decodes may also use other Microsoft decoders (the HEIF / AVIF, WebP, Raw and JPEG XL Store extensions), never another vendor's. Explorer thumbnails, size probes and band decoders: built-in only. Viewer WIC decodes of formats only a Store codec reads take a `NativeCodecProvider.DecodeGate` slot (`NativeImageDecoder.MayUseStoreCodec`). The PDF stream mode creates `CLSID_WICPngDecoder` directly. `GlideEncodeImage2W` runs under `GLIDE_GUARDED`; its metadata copy refuses a PDF | real |
+| 2b | WebP | Explorer tiles and the viewer's first view: Glide's own libwebp (`GlideWebp.cpp`); full frames: Skia; WIC never decodes a WebP (`DecodeImageBoundedW` returns before WIC). But libwebp started its own worker thread (`use_threads = 1`), outside every guard, reading the memory-mapped file: a page that cannot be read (OneDrive placeholder, a share that went away) faulted on that thread and ended Glide | Thumbnails, and files that are not plainly on a local fixed drive (or are offline / recall-on-access placeholders), decode on the calling thread only, which is under the export's guard. Large local files in the viewer keep the threaded decode | plausible |
+| 3 | Windows Shell / thumbnail cache | In-process Shell calls for formats Glide decodes itself: the Explorer I/O stage's cache probe for every route except PDF (`ThumbnailPipeline.cs:316`: PNG, GIF, WebP, TIFF, PSD, RAW, HEIC ... up to 4 at once), tab hover previews (`TabPreviewCache.cs:148`), the viewer's cache-only first view (`IImageDecoderBackend.cs:366`), the viewer's last resort with extraction (`:150`, `:214`). `SIIGBF_INCACHEONLY` instantiates no thumbnail handler, but runs Shell namespace, property and cloud-provider code; extraction runs handlers in-process when they opted out of isolation or are `IExtractImage`. `DecodeShellPreviewBoundedW` (`GlideNative.cpp:1182`) had no native PDF check | Every Shell call goes through `NativeImageDecoder.ShellRouteFor`: by default it runs in the decode process; in Glide's process only for formats Glide has no decoder for (`ShellThumbnailHandlers.GlideDecodesItself` = no Explorer thumbnail route: EPS, EMF / WMF, CorelDRAW, DWG ... in the viewer). The cache lookups are shortcuts: they never wait for the decode process to start (it is started in the background, `Prewarm`). Native PDF refusal in `DecodeShellPreviewBoundedW`. Not used anywhere: `SHGetFileInfo`, `ExtractIcon` / `IExtractIcon`, `SHGetImageList`, `IThumbnailCache` / `IExtractImage` / `IThumbnailProvider` called directly, `IPreviewHandler` (tile glyphs are Glide's own drawings). User-initiated only and unchanged: Open with, Properties, the context-menu verbs | real |
+| 4 | Windows Runtime async / callbacks | `GlidePdf.cpp` `WaitForOperation` (235-247): a load / stream render that completed or failed without a cancel was released at once, before the operation had called its `Completed` delegate on a pool thread. Checked and safe: `CompletionSignal` reference counting (1 + the operation's), its vtable lives in Glide.Native (never unloaded); `SHCreateMemStream` copies the document; `GlideVideo.cpp` stream / notify objects use atomic counts; Glide has no `RegisterWaitForSingleObject`, `CreateThreadpool*`, timer queues or APCs; managed timers touch managed state only; no managed COM objects handed to Windows | With a handler registered, only the handler confirms the end, for every end state (the same 20 s grace, then leaked and counted as before) | plausible (low) |
+| 5 | Video thumbnails / Media Foundation | No video thumbnails exist: video suffixes have no route (`ThumbnailRoutes.RouteFor` = None, tiles keep their glyph). Media Foundation is used only by overlays the user opens (`VideoOverlaySession` awaits the open), `MFShutdown` is never called (`GlideVideo.cpp:42-50`), `~VideoPlayer` shuts the engine down before releasing anything, every call goes through one managed lock | none needed | no |
+| 6 | SVG via Direct2D / WARP | `GlideSvg.cpp` (101-105, 186-196) created and destroyed a WARP device, Direct2D factory and device per tile (2 at once), and the start-up warm-up (`SvgTileRenderer.WarmUp`, from `MainWindow.Startup.cs`) did it in every session, also with no SVG in sight: the device churn 5.2.6 removed for PDFs | SVG tiles are drawn by Svg.Skia only (`SvgTileRenderer.Direct2DEnabled` is off unless `GLIDE_SVG_D2D=1`): no native engine, no WARP device, also not at warm-up. Svg.Skia already drew every SVG Direct2D declined, on its 64 MB stack behind `SvgSafety`; path-heavy files take about 200 ms instead of 25 ms per tile | real |
+| 7 | Memory-safety hardening | Glide.exe was built without Control Flow Guard (`Glide.App.csproj`; Glide.Native.dll already had `/guard:cf` and `/CETCOMPAT`), so CFG was off for the process and Windows' own indirect calls (the pool callback that jumped to 0xD) were not checked. The heap did not terminate on corruption | `<ControlFlowGuard>Guard</ControlFlowGuard>` (NativeAOT): CFG is on for the whole process, so a call through a bad pointer in Windows' own code fails fast at the call (`0xC0000409`, fast-fail code 10 = `FAST_FAIL_GUARD_ICALL_CHECK_FAILURE`) with the caller on the stack. `ProcessShutdown.ApplyHardening` (first thing in `Main`, every Glide process): `HeapSetInformation(HeapEnableTerminationOnCorruption)` and the image-load policy `NoLowMandatoryLabelImages`. Not set, each breaks something an image viewer loads (reasons in `ProcessShutdown.cs`): ACG (WARP, .NET generate code), Microsoft-signed-only images, strict CFG, extension-point blocking (legacy IMEs), strict handle checks, prefer-System32, remote-image blocking (portable build on a share). CET stays off (5.0.1 decision) | defence |
+| 8 | Abandoned native calls / managed buffers | The CALLER's share of a job split over helper threads ran without its own guard: a fault there (an unreadable page of a mapped JPEG / TIFF, a WIC fault) unwound straight to the export's guard and skipped the `join()`, while the helper threads kept running with references into the dead stack frame and kept writing into the destination, which for `GlideDecodeImageIntoW` is the locked Avalonia bitmap the managed side then unlocked and disposed: writes into freed memory and into a reused stack (`GlideNative.cpp` 627-636 / 688-693 / 1034-1038, `GlideJpeg.cpp` 243-252 / 495-498, `GlideTiff.cpp` 952-969 / 1022-1025). Checked and safe: `PdfPageRenderer` (document array allocated, pinned and used on the worker), `ShellPreviewGuard` tickets and late results, `SvgTileRenderer` (synchronous), the scheduler's pooled bytes, `ThumbnailDecode` cache copies, `NativeCodecProvider` (slot scope = native call) | The caller's share runs under `GlideGuardedCall`; the join always runs; then `GlideRethrowCallerFault` re-raises (a private code the guard filter passes through without touching the recorded fault) so the export fails exactly as before; the helper-thread budget is given back first | real (after a recovered fault) |
+| 9 | Plan B: the separate decode process | (new) | `DecodeWorkerClient` / `DecodeWorkerHost` / `DecodeWorkerProtocol` (`Glide.Imaging`): Glide.exe started with `--glide-decode-worker <pipe> <parent pid>` (no window, no settings; its crash capture writes to the main crash.log marked `role=helper`, dumps in `crash-dumps\helper`; second review), a per-start named pipe that only the current user can open; both sides check the other end's process id. Requests (engine, path, page, box) are multiplexed; answers carry BGRA pixels or a status. Engines in it: the Windows PDF engine (all PDF work: tiles, page sizes, the viewer, under the same render gate), the Shell (cache lookups, previews), and with protection / the setting On the native thumbnail bridge (TIFF, BMP, JPEG XR, WebP, DDS). A crash: the tile keeps its icon, files in flight are tried again, a file that crashed it alone (or twice) is skipped for the session, restart after 0.5 s doubling to 30 s, stopped for the session after more than 6 crashes in 2 minutes. A hang: past its limit the file is remembered as hanging and the process is ended (nothing leaked, nothing freed under an engine). It ends itself the moment the pipe breaks. Setting: Settings > Performance > "Separate process for PDFs and Windows thumbnails" (`performance.separateProcessDecoding`: Automatic (default) / On / Off). If it cannot be started on a PC at all, Automatic keeps the 5.2.6 in-process routes for engines that did not crash | design |
+| 10 | Crash-loop protection | (new) | `DecodeIsolation` (`Glide.Imaging/DecodeIsolation.cs`): when the previous session ended without a clean exit while an engine had work in flight in Glide's process (journal kinds `pdf` / `shell` / `svg`, or the file's thumbnail route: HEIC / AVIF / JPEG XL plug-ins, the WIC / native bridge), that engine is protected for the next 2 clean sessions: moved to the decode process (PDF, Shell, WIC bridge; also with the setting on Automatic), or switched off (codec plug-ins, SVG; or any engine when the decode process is off or unavailable). Evaluated inside `DecodeCrashGuard.Initialize`, before the first decode: a restored Explorer tab waits for it (once, at most 3 s). `engine_protection` / `engine_protection_relaxed` in crash.log, state in `engine-protection.txt`, a non-blocking notice with a Settings link (`MainWindow.DecodeIsolation.cs`) | design |
+| 11a | Guards recovering inside Windows | `GlideGuard.cpp` (93-157) recovered access violations and illegal instructions anywhere on a guarded thread, also inside ntdll (the heap manager), kernelbase, combase and in no module: Glide kept running on a damaged heap or COM state until a pool thread called through it later, far from the cause | A fault inside ntdll, kernelbase, kernel32, combase or rpcrt4, or a jump to an address that is not executable code (unmapped, freed, data; review: whoever the caller), is not recovered: the process ends at the fault with the faulting frame in the dump and crash.log (`GlideGuardNotRecoveredCount`). Faults in Glide's own decoders, WIC codecs, in-page errors and inside generated code (WARP's rasteriser: the PDF engine is switched off as in 5.2.6) are still recovered | plausible |
+| 11b | Other pool-thread paths | Checked and safe: `FolderWatch.cs` (managed watcher + timer, disposed under a lock), `ThumbnailPipeline` / `ShellPreviewGuard` / `ThumbnailScheduler` timers (managed state only, guarded), no `HICON` / `HBITMAP` double-destroy (one `DeleteObject` of the Shell bitmap; tile glyphs are drawn), no `DllMain`, no native globals with destructors that free shared state (the PDF engine objects are never released, `std::mutex` is trivially destructible), all managed worker threads are background threads | none | no |
+| 11c | The crash capture reports once | `GlideCrashCapture.cpp` (~747): the unhandled-exception filter writes its line only once per process, so the surviving `0xC0000002` could use the one report and the fatal `0xD` got only the first-chance line; it also calls the filter that replaced Glide's without checking that its module is still loaded | Fixed in the review round: up to 3 reports per process, a chained filter is called only while its module is loaded (see the review table) | diagnostics |
+
+The `0xC0000002` raised on a pool thread is not Glide's (no Glide code raises it); its component needs the new `stack=` line.
+
+### How a future crash.log or stack line shows which path it was
+
+- `decode_worker_crashed` (crash.log) with the helper's own `native_unhandled_exception v5.2.7 pid=... role=helper activity=... stack=` line in the same file:
+  the crash was in the PDF engine, the Shell or a WIC decoder in the decode process, and Glide kept running (paths 2, 3, 9). The
+  files in flight are listed. `decode_worker_hung`: an engine never returned for a file. `decode_worker_unavailable`: the process
+  could not be started on that PC (antivirus, policy).
+- `crash_during_shutdown` followed by the capture's line: a crash after the clean exit was recorded (path 1). No more crashes after a
+  close: it was the DLL unload / resident-process path.
+- `engine_protection`: which engine was busy when the previous session crashed; `engine_protection_relaxed`: back to normal.
+- A Windows Error Reporting dump in `crash-dumps\wer` / Event 1000 with `0xc0000409`: a fail fast. In the dump, fast-fail code 10
+  (`FAST_FAIL_GUARD_ICALL_CHECK_FAILURE`) is CFG stopping a call through a bad pointer (path 7): the frame below `ntdll!LdrpDispatchUserCallTarget`
+  (or `guard_dispatch_icall`) is the caller that used the dead pointer. `0xc0000374` is heap corruption caught where it happened.
+- `first_chance_fault_guarded` then `native_unhandled_exception module=ntdll.dll+...` (or `combase.dll`, or `none`) on a Glide decode
+  thread: a fault inside Windows' core that 5.2.6 would have recovered (path 11a); the `stack=` line names the decoder above it.
+- Crashes on pool threads in Glide's own process with PDFs or WebP thumbnails in flight, while PDFs already run in the decode process:
+  the next start moves the WIC bridge (WebP / TIFF / BMP) there too (path 10), so a repeat points at the remaining in-process engines.
+
+### Which formats still use the Windows Shell or a Store codec
+
+- The Shell, in the decode process: every Explorer tile's Windows-cache shortcut (all formats with a route except PDF), tab hover
+  previews, the viewer's cache-only first view of opaque formats, the viewer's last resort.
+- The Shell in Glide's own process: only formats Glide has no decoder for (EPS / AI, EMF / WMF / EMZ / WMZ, CDR / CMX, DWG / DXF, SKP,
+  PSP, PICT, ANI, IFF ...) in the viewer, when the decode process is off or unavailable; and the user's own Open with / Properties.
+- Microsoft's Store codecs (HEIF / AVIF, Raw Image Extension, JPEG XL, WebP extension): only the viewer's WIC fallback after Glide's own
+  decoder failed on such a file, under the guard and `NativeCodecProvider.DecodeGate`. Never another vendor's codec, never in thumbnails.
+
+### Binary size and start-up
+
+Measured with this round's `build.cmd fast` (`symbols\5.2.7\modules.txt`; CFG confirmed by `--guard:cf` in the ILC and `/guard:cf`
+in the link response files): Glide.exe 44,491,776 bytes (5.2.6: 42,992,640; +1,499,136 bytes, +3.5 %, almost all of it the CFG guard
+checks and the function table NativeAOT emits); Glide.Native.dll 1,070,592 bytes (+10,240 over the 5.2.7 stack-line build: the WIC
+selection, the shutdown filter, the guarded caller shares); Glide Setup.exe 21,324,293 bytes. Start-up adds one `HeapSetInformation`
+and one `SetProcessMitigationPolicy` call (microseconds; no start-up benchmark was run). The decode process starts only when an Explorer
+tab prepares thumbnails or the first PDF / Shell request comes, in the background (a second Glide.exe process; its memory was not
+measured here); it ends on close, on Speed Boost standby and when the setting is Off. The CFG check on every indirect call has a small
+run-time cost that was not measured (no benchmarks this round).
+
+### Tests (5.2.7)
+
+- `DecodeWorkerTests`: the protocol round trip (pixels from a padded native stride, damaged frames refused before allocating, the
+  strict switch), the host loop in-process (answers, ends on quit or a broken pipe, refuses a pipe whose server is not its parent), and
+  a TEST HOST process (this test assembly through `dotnet exec`, never Glide.exe): requests side by side, a crash costs one file and the
+  process comes back after the back-off, files in flight when another file crashed it are retried not blamed, a hang ends the process
+  and skips its file, a crash burst disables it, Stop is not a crash, a launcher that never connects makes it unavailable, and a real
+  PDF drawn by the Windows PDF engine in the test host.
+- `CrashIssue7Round527Tests`: the route matrix, crash-loop protection (engines from journal kinds and routes, the notice, the state file,
+  relaxing after two clean sessions), the thumbnail routes' engines, the PDF renderer's decode-process route (answers, retry = engine
+  busy, refused, password), no in-process Shell for formats Glide decodes, Microsoft-only WIC selection on real files (a JPEG and a BMP
+  get Windows' decoders, a PDF renamed `.png` and junk get none), the shutdown order with a fake terminate (clean journal, no
+  "previous session" report, no native work after it), the `crash_during_shutdown` line, and the source rules (CFG, heap termination
+  first in `Main`, no `CoUninitialize` / `FreeLibrary` on the exit path, guarded caller shares, libwebp threads, core-module faults not
+  recovered, the PDF completion rule, SVG without Direct2D, the setting).
+- Updated: `PdfEngineHardeningTests` (the completion rule), `CrashIssue7HardeningTests` (the PNG decoder by CLSID), `NativeEngineLimitsTests`
+  (no in-process cache probe without the decode process), `ThumbnailPipelineTests` (a test probe is not the Shell).
+
+Not covered by tests: a real CFG fail fast (needs a NativeAOT Glide.exe), heap-corruption termination, a fault inside ntdll on a guarded
+thread, a real third-party WIC codec or Shell extension (none installed here), the decode process as NativeAOT Glide.exe (the tests run
+the same loop in a CoreCLR test host), and the notice in the real window.
+
+### Independent review of 5.2.7 and what changed
+
+| # | Finding | Change | Test |
+|---|---|---|---|
+| 1 | The helper's start held the client lock across process start, the connection (15 s) and the hello (15 s); `Health` (UI thread via `Prewarm`), every tile's Shell route, Stop, standby and exit took the same lock: a blocked or slow helper froze the UI and every lane for up to 30 s, again after every back-off | `DecodeWorkerClient` rewritten: `Health` is a volatile read; one start runs on a background task (state `Starting`) that callers wait for only within their own time limit (`Prewarm` never waits); the connection is raced against the helper's exit (a helper that dies fails at once); every failed start counts toward the burst limit, and three failed starts in a row after a good one disable the helper for the session | `While_a_helper_start_hangs_health_never_blocks...`, `A_helper_that_ends_before_it_connects_fails_at_once...` |
+| 2 | Cancelled requests still ran in the helper; deadlines counted from the send (queue time included), so the watchdog could blame an innocent queued file and kill the helper; Shell calls had no client gate | The helper sends `Started` when a request begins; time limits and hang verdicts count from there and only a RUNNING request past its limit is blamed (a crash also strikes only requests that had started). A `Cancel` frame drops a request that has not started (answered `skipped`). The caller's engine slot (PDF render gate; new Shell and thumbnail gates sized like the helper's threads) is kept until the helper answered or was ended. A request still queued after twice its limit is withdrawn as "try again later" | `Time_spent_queued_behind_other_files...`, `Requests_whose_callers_gave_up...`, `A_caller_that_gives_up_keeps_its_engine_slot...` |
+| 3 | Stop / standby / exit wrote `Quit` under the write lock before killing; a helper that stopped reading blocked them (the UI thread) | Stop / exit / standby never write and never wait for the writer: they TerminateProcess first. Every write has a time limit; a write that does not finish counts as a hung helper | `A_helper_that_stops_reading_never_hangs_stop...` |
+| 4 | The guard still recovered an execute fault at a non-code address when `[rsp]` pointed into Glide.Native (a freed COM object of another DLL called from our code; wrong for tail calls) | A fault at an address that is not committed executable memory is never recovered, whoever the caller; faults inside still-mapped generated code (WARP) stay recoverable | `The_guard_never_recovers_a_fault_inside_windows_core...` (synthetic faults through `GlideGuardDecisionForTests`) |
+| 5 | The guarded caller share recorded a C++ exception (`std::bad_alloc`) as a native fault, which gets a file skipped | `GlideCallerShare`: after the join a fault is re-raised as before, a C++ exception is re-thrown as itself and becomes an ordinary failed decode | `The_callers_share_of_a_threaded_decode_always_joins...` (`GlideCallerShareSelfTest`) |
+| 6 | The helper's thumbnail bridge used built-in decoders only, unlike the in-process WIC route; TIFF-based camera RAW names (CR2, NEF, ARW, PEF, ORF, RW2, SR2 ...) got the built-in TIFF decoder (the small first-page preview) | The helper's bridge (`GlideDecodeThumbnailPolicyW`) may use Microsoft's Store codecs after the built-in ones; camera RAW names never get a built-in decoder: only Microsoft's Raw Image Extension (viewer, helper), otherwise Glide's own RAW reader | `Camera_raw_files_never_get_the_built_in_tiff_decoder...`, `The_shell_and_the_thumbnail_bridge_run_in_the_helper_process` |
+| 7 | Small items | Requests complete through a `TaskCompletionSource` (nothing to dispose); the pixels of an answer are read straight into the caller's locked bitmap (`DecodeWorkerPixelTarget`; one full copy and one large allocation fewer per page); the helper is started with `CreateProcessW` without inheriting any handle, suspended, put into a job object (kill on job close, no WER dialog), then resumed | `A_response_can_be_read_straight_into_a_caller_buffer`, `The_helper_runs_in_a_kill_on_close_job...` |
+| 8 | A rebuild of the same version replaced `symbols\<version>` | Every build keeps its own set: `symbols\<version>\<Glide.exe PE timestamp>-<Glide.Native.dll PE timestamp>\` + `latest.txt`; `map-crash-stack.ps1` picks the set whose `modules.txt` matches the line's `modules=`; `release.ps1` checks the newest set | `Every_builds_symbols_are_kept...` (runs both scripts) |
+| 9 | The unhandled-exception filter reported once per process, and chained to filters whose module may be unloaded | Up to 3 reports per process (interlocked counter); a chained filter is called only while it is executable code in a loaded image (`VirtualQuery`, no lock, no allocation) | `CrashCaptureChildProcessTests.Up_to_three_unhandled_exceptions...` (child process, kind 4) |
+
+Not done: the real NativeAOT `--glide-decode-worker` path was not run (that would start Glide.exe, even as a renamed copy). Instead the
+fast build's NativeAOT publish log was checked: no trimming / AOT warning (IL2xxx / IL3xxx) comes from the new code (`DecodeWorker*`,
+`DecodeIsolation`, `ProcessShutdown`, the launcher); the only ones are the existing Avalonia ReflectionBinding, Svg.Custom and ExCSS warnings.
+The tests run the same host loop in a CoreCLR test host.
+
+### Second review of 5.2.7
+
+**The clock bug (in shipped 5.2.6).** `GlidePdf.cpp` stored the start of a shared-engine draw as `GetTickCount64() | 1` so that 0 could mean
+"idle". On an even tick a stuck check in the same millisecond computed `tick - (tick + 1)`, which wraps to about 2^64, larger than the
+10 s stuck limit: `g_engineStuck` latched for the session after a draw of 0 ms, and every later PDF was drawn with a WARP device of its
+own (the per-render churn of 5.2.5 that 5.2.6 set out to remove; crash lines still said `pdf_engine=stuck`, but nothing in them showed how
+many devices were made). The reviewer reproduced it: 120 quick renders from three callers latched "stuck" in both runs (3-9 shared draws);
+with the real tick, 121/121 shared and no latch. So on the reporter's PC with 5.2.6 the shared engine was very likely NOT what drew most of
+the PDFs. 5.2.7 keeps the real tick and a separate "drawing" flag, and every time decision in the native code goes through
+`GlideTickNow()` / `GlideElapsedMs()` (saturating: `now < since` is 0); the only other tick arithmetic (the load wait in
+`WaitForOperation`) uses them too. `GlideSetTestClock` injects a clock for the regression test.
+
+| # | Finding | Change | Test |
+|---|---|---|---|
+| 1 | The clock bug above; device counts not visible; a hung draw made every following render create a WARP device | Real tick + `g_drawing`; `GlideElapsedMs` everywhere. Devices are counted per route (shared / per-render / fallback / stream) in the crash state (`pdf_devices=` on every native crash line) and in `PdfPageRenderer.DiagnosticState`. A render that finds the shared engine stuck: in the helper it answers "busy" (no device; the supervisor recycles the helper once the hung draw passes its limit, `GlidePdfSetStuckPolicy(1)` from `CommandLineTools`); in Glide's own process at most ONE fallback device exists at a time, others are "busy" | `A_draw_that_began_in_the_same_millisecond_on_an_even_tick_never_marks_the_shared_engine_stuck` (injected even tick; fails on the old code), `A_stuck_shared_engine_makes_the_helper_answer_busy...`, `Every_tick_subtraction_in_the_native_code_goes_through_the_saturating_helper` |
+| 2 | The engine thread ignored `GlideCoInitializeMta()`'s result; a PDF worker continued after a failure (RPC_E_CHANGED_MODE on an STA thread) | The engine thread checks it and records `CoGetApartmentType` (outside the MTA it draws nothing; it never exits, so its success is not balanced); a render thread outside the MTA fails the render cleanly (balanced when it initialised); both apartments and the refusals are in `pdf_apartment=` | `A_pdf_render_runs_only_in_the_multithreaded_apartment...` (STA thread refused, MTA thread draws) |
+| 3 | The reporter thread read the faulting thread's `EXCEPTION_POINTERS` and could still read them after the bounded wait gave up | The record and context are copied into the reporter's own static storage before the hand-over (no allocation; the chained record and the extended-state flag are dropped); after a timeout the reporter stays busy for good, so the copy is never overwritten | `The_reporter_writes_the_details_from_its_own_copy...` (child kind 5: slow reporter, the original destroyed) |
+| 4 | No record of a `0xC0000002` that is later handled | First-chance line `first_chance_not_implemented` with `stack=` / `scan=` / `modules=`, at most 3 per process, allocation- and lock-free, never handles anything | `A_handled_status_not_implemented_leaves_at_most_three...` (child kind 6) |
+| 5 | Entries did not say which process wrote them; the helper wrote to `decode-worker\crash.log` | Every entry (native and managed) carries ` pid=<id> started=<UTC> role=ui|helper`; native lines add `activity=<stage>:<route>:<ms>ms` for the faulting thread (stages load / render / shell / decode, routes shared / perrender / stream / fallback) and `busy=` counts of every stage. The helper installs its capture into the main folder with role helper (`GlideSetCrashRole`): one crash.log, dumps in `crash-dumps\helper` | `CrashCaptureChildProcessTests`: identity on kind 1, `role=helper activity=render:shared:<n>ms` on kind 7, no path separator in any line |
+| 6a | `PdnDecoderTests.Gzip_wrapped_graph_and_paint_net_2_0_files_decode` failed in full runs | A real bug: a Paint.NET 2.0 file has no header, so the gunzip limit stayed at 1 GiB and the memory check asked for 2 GiB free; under the full run's memory use a 1 KB file was refused. The limit now follows the compressed size (deflate expands at most ~1032:1) | `A_small_paint_net_2_0_file_decodes_when_little_memory_is_free` (1 GiB free; fails on the old code) |
+| 6b | `HoverToolTipTests.A_tooltip_open_on_a_search_result_closes...` | A race in the test: setting the search text armed the 140 ms debounce, which could rebuild the list again during the reopen loop and detach the button before the checked rebuild. The test now flushes the pending search (`FlushPendingSearch`) | itself |
+| 6c | `InstantTabSwitchTests.Back_from_a_picture_tab...` | The test compared the newest write time of every file under the settings folder, which in tests also holds the thumbnail disk cache; its background tile writes were taken for a reload. The cache folder is excluded (nothing was reloaded) | itself |
+
+None of the three failures was caused by the 5.2.7 isolation code (6a was a latent decoder bug made visible by memory pressure).
+
+### Ask the reporter for (5.2.7)
+
+- `%LOCALAPPDATA%\Glide\crash.log` (the helper process now writes there too, marked `role=helper`); older builds' `decode-worker\crash.log` (the `stack=` lines; no file names in them).
+- Whether a notice about a separate process appeared after a crash, and whether Glide still closes (a `decode_worker_crashed` line with
+  Glide still open is the expected outcome now).

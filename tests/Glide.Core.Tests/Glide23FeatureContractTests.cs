@@ -131,11 +131,13 @@ public sealed class Glide23FeatureContractTests
 
         Assert.Contains("Background=\"Transparent\"", xaml, StringComparison.Ordinal);
         Assert.Contains("TransparencyLevelHint=\"Transparent\"", xaml, StringComparison.Ordinal);
-        Assert.Contains("x:Name=\"MainRoot\" RowDefinitions=\"44,*\" Background=\"{DynamicResource BrushWindow}\"", xaml, StringComparison.Ordinal);
+        // MainRoot paints BrushWindow through a binding each window owns (ApplyMainRootBackground), not a XAML DynamicResource:
+        // Overlay mode must be able to drop it (OverlayMultiWindowTests). The Window itself never gets the theme brush.
+        Assert.Contains("x:Name=\"MainRoot\" RowDefinitions=\"44,*\">", xaml, StringComparison.Ordinal);
         Assert.Contains("Background = Brushes.Transparent;", code, StringComparison.Ordinal);
         Assert.Contains("MainRoot.Background = Brushes.Transparent;", code, StringComparison.Ordinal);
-        Assert.Contains("MainRoot.Background = normalWindowBrush;", code, StringComparison.Ordinal);
-        Assert.DoesNotContain("Background = normalWindowBrush;", code.Replace("MainRoot.Background = normalWindowBrush;", string.Empty), StringComparison.Ordinal);
+        Assert.Contains("MainRoot.GetResourceObservable(\"BrushWindow\"", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("Background = normalWindowBrush;", code, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -614,6 +614,7 @@ public static class SettingsStore
             loaded.ShowInExplorerTarget = ShowInExplorerTargets.Normalize(loaded.ShowInExplorerTarget);
             loaded.ExplorerDefaultView = ExplorerDefaultViews.Normalize(loaded.ExplorerDefaultView);
             loaded.ExplorerFolderPreviewStyle = Glide.Core.Settings.FolderPreviewStyles.Normalize(loaded.ExplorerFolderPreviewStyle);
+            loaded.SeparateProcessDecoding = Glide.Imaging.DecodeIsolation.Normalize(loaded.SeparateProcessDecoding);
             loaded.ExplorerLocateOpensIn = Glide.Core.Navigation.ExplorerLocateTargets.Normalize(loaded.ExplorerLocateOpensIn);
         loaded.ExplorerBackReturnsToImage = Glide.Core.Navigation.ExplorerBackReturnModes.Normalize(loaded.ExplorerBackReturnsToImage);
 

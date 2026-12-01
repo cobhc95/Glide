@@ -110,6 +110,7 @@ internal static class ThumbnailDecode
             case ThumbnailRoute.None:
                 return null;
             case ThumbnailRoute.Svg:
+                if (DecodeIsolation.RouteFor(DecodeEngine.Svg) == DecodeRoute.Off) return null; // 5.2.7: crash-loop protection
                 DecodingForTests?.Invoke(path);
                 return ThumbnailExtendedDecode.DecodeSvg(path, width);
             case ThumbnailRoute.Pdf:
@@ -120,14 +121,15 @@ internal static class ThumbnailDecode
                 DecodingForTests?.Invoke(path);
                 if (ThumbnailExtendedDecode.DecodeBuiltIn(path, width) is { } managed) return managed;
                 // Block-compressed DDS is not a built-in raster: the viewer reaches it through WIC, so does the tile.
-                return path.EndsWith(".dds", StringComparison.OrdinalIgnoreCase) ? ThumbnailExtendedDecode.DecodeWic(path, width) : null;
+                return path.EndsWith(".dds", StringComparison.OrdinalIgnoreCase) ? DecodeWicRoute(path, width, bridge: false) : null;
             }
             case ThumbnailRoute.Provider:
+                if (DecodeIsolation.RouteFor(DecodeEngine.Codec) == DecodeRoute.Off) return null; // 5.2.7: crash-loop protection
                 DecodingForTests?.Invoke(path);
                 return ThumbnailExtendedDecode.DecodeProvider(path, width);
             case ThumbnailRoute.Wic:
                 DecodingForTests?.Invoke(path);
-                return ThumbnailExtendedDecode.DecodeWic(path, width);
+                return DecodeWicRoute(path, width, bridge: false);
         }
 
         // JPEG family (camera folders; .jfif / .jif / .mpo too): libjpeg-turbo DCT-scaled decode with the fast IDCT, about
@@ -146,6 +148,9 @@ internal static class ThumbnailDecode
         else if (route == ThumbnailRoute.NativeBridge)
         {
             DecodingForTests?.Invoke(path);
+            var wic = DecodeIsolation.RouteFor(DecodeEngine.Wic);
+            if (wic == DecodeRoute.Off) return null; // 5.2.7: crash-loop protection (no Skia fallback either: same files)
+            if (wic == DecodeRoute.Worker) return DecodeWicRoute(path, width, bridge: true);
             if (NativeImageDecoder.TryDecodeThumbnail(path, width, out var native) && native is not null) return native;
         }
         using Stream stream = bytes is not null && length > 0 && route != ThumbnailRoute.NativeBridge
@@ -159,6 +164,26 @@ internal static class ThumbnailDecode
         catch (Exception ex) when (SkiaDecodeGuard.IsRefusal(ex) || ex is InvalidDataException) { return null; }
         if (route is not ThumbnailRoute.Jpeg and not ThumbnailRoute.NativeBridge) DecodingForTests?.Invoke(path);
         return Bitmap.DecodeToWidth(stream, width, BitmapInterpolationMode.LowQuality);
+    }
+
+    /// <summary>
+    /// 5.2.7 (GitHub issue #7): the WIC / native-bridge thumbnail on the route <see cref="DecodeIsolation"/> picks: in Glide's process
+    /// (the bridge, or the bounded WIC decode), in the separate decode process (after crash-loop protection moved Windows' image
+    /// decoders there, or with the setting On), or not at all. A decode process that was restarting asks for a later retry.
+    /// </summary>
+    private static Bitmap? DecodeWicRoute(string path, int width, bool bridge)
+    {
+        switch (DecodeIsolation.RouteFor(DecodeEngine.Wic))
+        {
+            case DecodeRoute.Off:
+                return null;
+            case DecodeRoute.Worker:
+                try { return NativeImageDecoder.TryDecodeThumbnailInWorker(path, width, out var isolated) ? isolated : null; }
+                catch (TimeoutException) { throw new ThumbnailRetryLaterException("The decode process was restarting."); }
+            default:
+                if (!bridge) return ThumbnailExtendedDecode.DecodeWic(path, width);
+                return NativeImageDecoder.TryDecodeThumbnail(path, width, out var native) ? native : null;
+        }
     }
 
     private static unsafe Bitmap? TryLoadFromCache(ThumbnailDiskCache cache, ThumbnailDiskCache.Stamp stamp)

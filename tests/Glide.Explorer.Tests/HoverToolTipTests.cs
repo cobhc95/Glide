@@ -206,8 +206,11 @@ public sealed class HoverToolTipTests
                 await Settle(h);
                 void Rebuild(string query)
                 {
+                    // Setting the text arms the 140 ms search debounce. 5.2.7: run that search now (FlushPendingSearch stops the timer and
+                    // rebuilds at once). Before, the armed timer could fire during the reopen loop below and rebuild the list a second time,
+                    // so the checked button was already detached when the test replaced the results and its tooltip never closed.
                     w.FindControl<TextBox>("SearchBox")!.Text = query;
-                    typeof(SettingsWindow).GetMethod("RunSearchRebuildCore", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(w, [query, false]);
+                    w.FlushPendingSearch();
                 }
                 Rebuild("tag groups");
                 await Settle(h);

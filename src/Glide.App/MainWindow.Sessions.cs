@@ -157,6 +157,9 @@ public partial class MainWindow
         _warmPresentationGateActive = false;
         // Silence overlay videos before the window disappears; the overlays are disposed with it.
         _overlays?.SetVideosSuspended(true);
+        // 5.2.7 (GitHub issue #7): nothing in standby needs the separate decode process (PDF engine, Shell): end it now. It starts again
+        // with the next thumbnail. Glide's own process keeps no PDF / Shell work running across a close.
+        Glide.Imaging.DecodeWorkerClient.Shared.Stop("standby");
         Opacity = _sessionOpacity;
 
         // Cancel both UI request epochs and the loader generation before detaching the old frame.

@@ -15,6 +15,8 @@ namespace Glide.Core.Tests;
 /// </list>
 /// The child ends itself (TerminateProcess, exit code 0x7E57) as soon as the capture has written its line and dump, so Windows Error
 /// Reporting never sees an unhandled crash: no report and no Application Error event per test run.
+/// 5.2.7: every entry carries a "stack=" line (frames as module+0xOFFSET, a stack scan, module timestamps) that must stay free of
+/// paths and folder names, so the reporter can paste it publicly.
 /// Not covered here: Glide.exe itself is NativeAOT, the child is CoreCLR (the native capture is the same DLL and the same code; how
 /// each runtime ends the process afterwards differs), and a __fastfail / CFG failure, which no handler can see (WER LocalDumps from
 /// Setup covers those).
@@ -79,6 +81,51 @@ public sealed class CrashCaptureChildProcessTests
         Assert.Contains("pdf_mode=", log, StringComparison.Ordinal);
         Assert.NotEmpty(dumps);
         Assert.Contains("dump=glide-", log, StringComparison.Ordinal);
+        var frames = AssertStackLine(log, dir.Path);
+        // The faulting function itself (FaultingThread, in the child's Glide.Native.dll) is the first frame.
+        Assert.StartsWith("Glide.Native.dll+0x", frames[0], StringComparison.Ordinal);
+        // 5.2.7 (review): which process wrote it, on the faulting thread's line and on the reporter's: pid, start time, role (no path).
+        Assert.Matches(@"\] native_unhandled_exception vselftest pid=\d+ started=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ role=ui activity=none busy=", log);
+        Assert.Matches(@"native_crash_details kind=native_unhandled_exception vselftest pid=\d+ started=\S+ role=ui ", log);
+        Assert.Contains("pdf_devices=shared:", log, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_reporter_writes_the_details_from_its_own_copy_after_the_faulting_thread_gave_up_waiting()
+    {
+        // 5.2.7 (review): kind 5: the reporter is slower than the faulting thread's wait; that thread then destroys its exception record
+        // and context. 5.2.6 handed the reporter the faulting thread's own record (it would have read 0x11111111 or garbage).
+        using var dir = new TempDir("glide-crash-child-5");
+        var (exit, log, _) = RunChild(5, dir.Path);
+        Assert.Equal(SelfEndedExitCode, exit);
+        var details = log.Split(["\r\n", "\n"], StringSplitOptions.None).SkipWhile(l => !l.Contains("native_crash_details", StringComparison.Ordinal)).Skip(1).FirstOrDefault();
+        Assert.NotNull(details);
+        Assert.StartsWith("code=0xC0000005", details, StringComparison.Ordinal);
+        Assert.DoesNotContain("0x11111111", log, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_handled_status_not_implemented_leaves_at_most_three_first_chance_lines_with_their_stack()
+    {
+        using var dir = new TempDir("glide-crash-child-6");
+        var (exit, log, dumps) = RunChild(6, dir.Path);
+        Assert.Equal(SelfEndedExitCode, exit); // handled: the process lived on
+        Assert.Equal(3, System.Text.RegularExpressions.Regex.Matches(log, @"\] first_chance_not_implemented vselftest pid=").Count);
+        Assert.Contains("code=0xC0000002", log, StringComparison.Ordinal);
+        Assert.Empty(dumps); // a line only, no dump
+        AssertStackLine(log, dir.Path);
+    }
+
+    [Fact]
+    public void A_crash_in_the_decode_helper_says_role_helper_and_what_the_thread_was_doing()
+    {
+        using var dir = new TempDir("glide-crash-child-7");
+        var (exit, log, dumps) = RunChild(7, dir.Path);
+        Assert.Equal(SelfEndedExitCode, exit);
+        Assert.Matches(@"native_unhandled_exception vselftest pid=\d+ started=\S+ role=helper activity=render:shared:\d+ms busy=load:0,render:1,", log);
+        Assert.Empty(dumps); // the helper's dumps go to crash-dumps\helper, never pruning the UI process's
+        Assert.NotEmpty(Directory.GetFiles(Path.Combine(dir.Path, "crash-dumps", "helper"), "*.dmp"));
+        AssertStackLine(log, dir.Path);
     }
 
     [Fact]
@@ -91,6 +138,7 @@ public sealed class CrashCaptureChildProcessTests
         Assert.Contains("region=none (not mapped)", log, StringComparison.Ordinal);
         Assert.Contains("native_crash_details kind=first_chance_fault", log, StringComparison.Ordinal);
         Assert.NotEmpty(dumps);
+        AssertCallerFrameFollowsTheBadAddress(AssertStackLine(log, dir.Path));
     }
 
     [Fact]
@@ -103,5 +151,53 @@ public sealed class CrashCaptureChildProcessTests
         Assert.Contains("region=none (heap, not executable)", log, StringComparison.Ordinal);
         Assert.Contains("access=execute", log, StringComparison.Ordinal);
         Assert.NotEmpty(dumps);
+        AssertCallerFrameFollowsTheBadAddress(AssertStackLine(log, dir.Path));
+    }
+
+    /// <summary>
+    /// The first entry's "stack=" line: at least one module+0x frame, a modules= list naming Glide.Native.dll with its timestamp,
+    /// bounded, and nothing that could name a user's files (no path separator in the whole log, no temp folder name). Returns the frames.
+    /// </summary>
+    private static string[] AssertStackLine(string log, string folder)
+    {
+        var line = log.Split(["\r\n", "\n"], StringSplitOptions.None).FirstOrDefault(l => l.StartsWith("stack=", StringComparison.Ordinal));
+        Assert.NotNull(line);
+        Assert.True(line.Length <= 2048, $"the stack line is {line.Length} characters");
+        var scan = line.IndexOf(" scan=", StringComparison.Ordinal);
+        var modules = line.IndexOf(" modules=", StringComparison.Ordinal);
+        Assert.True(scan > 0 && modules > scan, line);
+        var frames = line["stack=".Length..scan].Split(',');
+        Assert.Contains(frames, f => f.Contains("+0x", StringComparison.Ordinal));
+        Assert.Matches(@"modules=(.*,)?Glide\.Native\.dll@[0-9A-F]{8}:[0-9A-F]+", line);
+        // Shareable in public: no path separator anywhere in what the capture wrote, and no folder name.
+        Assert.DoesNotContain('\\', log);
+        Assert.DoesNotContain('/', log);
+        Assert.DoesNotContain(Path.GetFileName(folder), log, StringComparison.OrdinalIgnoreCase);
+        var temp = Path.GetFileName(Path.GetTempPath().TrimEnd(Path.DirectorySeparatorChar));
+        if (!string.IsNullOrEmpty(temp)) Assert.DoesNotContain(temp, log, StringComparison.OrdinalIgnoreCase);
+        return frames;
+    }
+
+    [Fact]
+    public void Up_to_three_unhandled_exceptions_are_reported_and_a_chained_filter_whose_module_is_gone_is_skipped()
+    {
+        // 5.2.7 (review): kind 4 sends four exceptions through the unhandled-exception filter in one process (the first a 0xC0000002 a
+        // Windows component would swallow, as on the reporter's PC), with a chained filter pointing at freed memory. 5.2.6 wrote one
+        // report and would have called the dead filter (a crash inside the crash handler: another exit code).
+        using var dir = new TempDir("glide-crash-child-4");
+        var (exit, log, _) = RunChild(4, dir.Path);
+        Assert.Equal(SelfEndedExitCode, exit);
+        Assert.Equal(3, System.Text.RegularExpressions.Regex.Matches(log, @"\] native_unhandled_exception vselftest").Count);
+        Assert.Contains("code=0xC0000002", log, StringComparison.Ordinal);
+    }
+
+    /// <summary>A call into a bad address: the bad address first, then the caller (the child's own Glide.Native.dll) found from [Rsp].</summary>
+    private static void AssertCallerFrameFollowsTheBadAddress(string[] frames)
+    {
+        Assert.True(frames.Length >= 2, string.Join(",", frames));
+        Assert.StartsWith("0x", frames[0], StringComparison.Ordinal); // in no module: the raw address
+        var firstResolved = Array.FindIndex(frames, f => f.Contains("+0x", StringComparison.Ordinal));
+        Assert.Equal(1, firstResolved);
+        Assert.StartsWith("Glide.Native.dll+0x", frames[1], StringComparison.Ordinal);
     }
 }

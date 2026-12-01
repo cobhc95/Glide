@@ -17,6 +17,11 @@
     5. git status in the clone; commit "Glide <v>", tag v<v>, push main + tag, `gh release create` with the assets.  [-Publish only]
     6. Download the published assets and verify the installer hash.                                                 [-Publish only]
 
+  Symbols (5.2.7, GitHub issue #7): the release build (build.cmd) must have left symbols\<version>\ with Glide.pdb,
+  Glide.Native.pdb and modules.txt (tools\archive-symbols.ps1). Step 2 checks it; with -Publish a missing folder stops the run.
+  Keep that folder (and back it up) for as long as the release is in use: it is the only way to map a crash.log "stack="
+  frame (Glide.exe+0x...) to source. It is never committed, uploaded or packaged.
+
   Hand checks (release notes review, screenshots, update check against the published build) stay with the owner.
 
 .EXAMPLE
@@ -73,6 +78,17 @@ if (-not (Test-Path $setup) -and (Test-Path $built)) { Run "copy 'Glide Setup.ex
 $installer = if (Test-Path $setup) { $setup } elseif (Test-Path $built) { $built } else { $null }
 if (-not $installer) { Fail "no installer in $ReleaseDir (build it with build.cmd first)" }
 if (-not (Test-Path $portable)) { Fail "missing $portable" }
+# 5.2.7: the symbols of this exact build (crash.log stack lines are mapped with them; build.cmd writes them).
+$symbols = Join-Path $root "symbols\$Version"
+# 5.2.7 (review): every build keeps its own set (symbols\<version>\<build>\); the one checked is the newest (latest.txt, written by
+# tools\archive-symbols.ps1 for the build that made the installer). A flat set from before the per-build folders still counts.
+$latestFile = Join-Path $symbols 'latest.txt'
+if (Test-Path $latestFile) { $symbols = Join-Path $symbols ((Get-Content $latestFile -Raw).Trim()) }
+$missingSymbols = @('Glide.pdb', 'Glide.Native.pdb', 'modules.txt') | Where-Object { -not (Test-Path (Join-Path $symbols $_)) }
+if ($missingSymbols) {
+    $message = "symbols\$Version is missing $($missingSymbols -join ', ') (rebuild with build.cmd; tools\archive-symbols.ps1)"
+    if ($live) { Fail $message } else { Write-Host "   WARNING: $message" -ForegroundColor Yellow }
+} else { Write-Host "   symbols: $symbols (Glide.pdb, Glide.Native.pdb, modules.txt)" }
 $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
 Write-Host "   installer SHA256 $hash"
 Run 'write Glide.Setup.sha256' { Set-Content -Path $shaFile -Value "$hash  Glide.Setup.exe" -Encoding ascii -NoNewline }
@@ -105,7 +121,7 @@ Test-Privacy $root
 Step "Mirror into $Clone"
 if (-not (Test-Path (Join-Path $Clone '.git'))) { Fail "$Clone is not a git clone (git clone https://github.com/$Repo.git $Clone)" }
 $excludeDirs = @('.git', 'Archive', '.artifacts', 'artifacts', 'dist', 'dist-installer', 'dist-portable', '.vs', '.idea', '.vscode',
-    'bin', 'obj', 'build', 'TestResults', 'coverage', 'diagnostics-out', 'AvaloniaUI', '__pycache__', '.claude', '5.1 Screenshots')
+    'bin', 'obj', 'build', 'TestResults', 'coverage', 'diagnostics-out', 'AvaloniaUI', '__pycache__', '.claude', '5.1 Screenshots', 'symbols')
 $excludeFiles = @('build-output.txt', 'installer-output.txt', '*.log', '*.zip', 'Glide-*.exe', 'Glide Setup.exe', 'Glide Setup.sha256',
     '*.user', '*.pdb', 'codecs.index.json')
 [string[]]$listOnly = if ($live) { @() } else { @('/L') }

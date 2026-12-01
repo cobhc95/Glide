@@ -30,6 +30,20 @@ public static class ShellThumbnailHandlers
     public static bool ShellAllowed(string? path) =>
         !string.IsNullOrWhiteSpace(path) && !path.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// 5.2.7 (GitHub issue #7): true for a format Glide decodes with its own decoders (every format with an Explorer thumbnail route).
+    /// Such a file never goes to the Windows Shell inside Glide's process any more; the Shell is asked only in the separate decode
+    /// process, or (in Glide's process) for formats Glide has no decoder for. Set by the app (it knows the routes); false until then.
+    /// </summary>
+    public static Func<string, bool> GlideDecodesItselfPredicate { get; set; } = static _ => false;
+
+    /// <summary>See <see cref="GlideDecodesItselfPredicate"/>.</summary>
+    public static bool GlideDecodesItself(string path)
+    {
+        try { return GlideDecodesItselfPredicate(path); }
+        catch { return false; }
+    }
+
     /// <summary>True when the file's effective thumbnail handler is Glide's own provider.</summary>
     public static bool IsGlideProvider(string path)
     {

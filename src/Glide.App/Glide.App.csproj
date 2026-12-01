@@ -22,7 +22,21 @@
          CET-capable PCs. 5.0.1 keeps the .NET 8 behaviour (off). Turning it on needs a manual interop test pass on
          a CET-capable PC first (docs\NET10-MIGRATION-PLAN.md, decision 1). The native C++ DLLs keep /CETCOMPAT. -->
     <CETCompat>false</CETCompat>
+    <!-- 5.2.7 (GitHub issue #7): Control Flow Guard for Glide.exe (NativeAOT). With the exe marked, CFG is on for the whole process, so
+         Windows' own indirect calls (a thread-pool callback, a COM vtable call in a system DLL) are checked too: a call through a
+         freed or garbage pointer (the reporter's call to address 0xD) ends the process at the faulty call, with a stack that names
+         the caller, instead of executing whatever is there. DLLs built without CFG still load (their code is not checked). -->
+    <ControlFlowGuard>Guard</ControlFlowGuard>
+    <!-- 5.2.7 (GitHub issue #7): Release keeps symbols for Glide.exe only (Directory.Build.props turns them off for every other
+         project). NativeAOT then links with /DEBUG and publishes the native Glide.pdb next to Glide.exe; build.cmd moves it to
+         symbols\<version>\ before the installer and the portable files are made, so it never ships. It maps a crash.log
+         "stack=" frame (Glide.exe+0x...) to source. The exe only gains a debug-directory entry. -->
+    <DebugType Condition="'$(Configuration)' == 'Release'">portable</DebugType>
   </PropertyGroup>
+  <ItemGroup Condition="'$(PublishAot)' == 'true'">
+    <!-- The debug directory names the PDB by file name only, not by the build folder (which holds the user name). -->
+    <LinkerArg Include="/PDBALTPATH:$(AssemblyName).pdb" />
+  </ItemGroup>
   <ItemGroup>
     <!-- 5.1.1 RAM (docs/audits/ram-audit-5.1.1.md #6): the GC compacts (incl. the large object heap) rather than grow
          when fragmentation passes ~5/10. Decoded frames are native (Skia), so this only touches managed buffers; the

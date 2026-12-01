@@ -19,6 +19,8 @@ internal static partial class Program
         {
             try { SetDllDirectoryW(string.Empty); } catch { /* DLL search hardening is best effort */ }
         }
+        // 5.2.7 (GitHub issue #7): heap corruption ends the process where it is detected; no low-integrity DLLs (ProcessShutdown).
+        Glide.Imaging.ProcessShutdown.ApplyHardening();
 
         // Pre-warm thread pool to eliminate cold-launch worker thread dispatch delays
         ThreadPool.SetMinThreads(Math.Max(8, Environment.ProcessorCount), 8);
@@ -173,6 +175,7 @@ internal static partial class Program
             // This process now creates a UI (normally as the elected broker owner). Start the crash
             // breadcrumb file only here so short-lived forwarding helpers cannot overwrite the owner trace.
             StartupTrace.Write("ui_process", $"owner={electedBrokerOwner}");
+            ConfigureDecodeIsolation();
             if (electedBrokerOwner) _ = Task.Run(StartupTrace.TrimIfLarge);
             if (diagnosticTraceRequested)
                 LiveDiagnosticTrace.Initialize(AppVersion.DiagnosticTag);
@@ -219,6 +222,9 @@ internal static partial class Program
             App.BeginApplicationShutdown("lifetime_returned");
             exitReason = $"ui_lifetime_ended code={lifetimeExitCode} windowEverShown={App.AnyWindowEverOpened}";
             LiveDiagnosticTrace.MarkCleanExit(0);
+            // 5.2.7 (GitHub issue #7): the process ends here, in a fixed order, with TerminateProcess (ProcessShutdown.EndProcess): no
+            // DLL unload code, no CoUninitialize / FreeLibrary, no engine torn down under a Windows pool thread. Does not return.
+            EndUiProcess(0, exitReason);
             return 0;
         }
         catch (Exception ex)
@@ -240,6 +246,53 @@ internal static partial class Program
     }
 
 
+    /// <summary>
+    /// 5.2.7 (GitHub issue #7): the UI process's part of decode isolation: the separate decode process is this executable started with
+    /// <see cref="Glide.Imaging.DecodeWorkerHost.Switch"/> (no window; it ends itself when this process goes), crash-loop protection
+    /// maps a file that was being decoded to its engine through the thumbnail routes, and the Windows Shell is never asked in this
+    /// process about a format Glide decodes itself.
+    /// </summary>
+    internal static void ConfigureDecodeIsolation()
+    {
+        Glide.Imaging.DecodeIsolation.Classifier = ThumbnailRoutes.EngineFor;
+        Glide.Imaging.ShellThumbnailHandlers.GlideDecodesItselfPredicate = ThumbnailRoutes.CanThumbnail;
+        Glide.Imaging.DecodeWorkerClient.Launcher = DecodeWorkerStartInfo;
+    }
+
+    internal static System.Diagnostics.ProcessStartInfo? DecodeWorkerStartInfo(string pipeName)
+    {
+        var exe = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(exe) || !File.Exists(exe)) return null;
+        var start = new System.Diagnostics.ProcessStartInfo(exe)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = AppContext.BaseDirectory, // never the folder of an opened picture (DLL planting)
+        };
+        start.ArgumentList.Add(Glide.Imaging.DecodeWorkerHost.Switch);
+        start.ArgumentList.Add(pipeName);
+        start.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        return start;
+    }
+
+    /// <summary>
+    /// 5.2.7: the end of the UI process. The window's close path already saved the session, settings, history and placement; here the
+    /// traces and the thumbnail disk cache's queued writes are flushed, then <see cref="Glide.Imaging.ProcessShutdown.EndProcess"/>
+    /// stops native work, records the clean exit in the decode journal and ends the process.
+    /// </summary>
+    private static void EndUiProcess(int exitCode, string exitReason)
+    {
+        var glideData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Glide");
+        Glide.Imaging.ProcessShutdown.EndProcess(exitCode, glideData, AppVersion.DiagnosticTag, () =>
+        {
+            try { Glide.Imaging.ThumbnailDiskCache.Current?.WaitForWrites(TimeSpan.FromMilliseconds(500)); } catch { }
+            try { Glide.App.Diagnostics.OverlayNavigationTrace.Export(); } catch { }
+            StartupTrace.Write("exit", exitReason + " end=terminate_process");
+            GlidePerformanceTrace.Mark("process_exit");
+            GlidePerformanceTrace.Flush();
+        });
+    }
+
     [System.Runtime.InteropServices.LibraryImport("user32.dll")]
     private static partial int GetSystemMetrics(int index);
 
@@ -254,6 +307,7 @@ internal static partial class Program
     internal static Glide.Core.Settings.GlideSettingsState LoadSettingsAndActivateSortOrder()
     {
         var settings = SettingsStore.Load();
+        Glide.Imaging.DecodeIsolation.SetMode(settings.SeparateProcessDecoding); // 5.2.7: before the first thumbnail
         Glide.Core.ImageSortOrder.Current = Glide.Core.ImageSortOrder.SpecFor(settings.NavigationSortOrder, settings.NavigationSortDescending);
         Glide.Core.Navigation.NavigationTypeFilter.Current = Glide.Core.Navigation.NavigationTypeFilter.SpecFor(settings.NavigationFileTypeFilterMode, settings.NavigationFileTypeFilterExtensions);
         return settings;
@@ -288,7 +342,7 @@ internal static partial class Program
             string pdf;
             try { pdf = Glide.Imaging.PdfPageRenderer.DiagnosticState(); }
             catch { pdf = "pdf_engine=unknown"; }
-            File.AppendAllText(Path.Combine(root, "crash.log"), $"[{DateTime.UtcNow:O}] {kind} v{AppVersion.DiagnosticTag}{Environment.NewLine}{detail}{Environment.NewLine}{pdf}{Environment.NewLine}{Environment.NewLine}");
+            File.AppendAllText(Path.Combine(root, "crash.log"), $"[{DateTime.UtcNow:O}] {kind} v{AppVersion.DiagnosticTag}{Glide.Imaging.NativeProcessSupport.IdentityText}{Environment.NewLine}{detail}{Environment.NewLine}{pdf}{Environment.NewLine}{Environment.NewLine}");
         }
         catch { /* the crash logger cannot log its own failure */ }
     }

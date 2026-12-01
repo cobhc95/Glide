@@ -11,7 +11,9 @@
         Background="Transparent"
         TransparencyLevelHint="Transparent"
         TransparencyBackgroundFallback="Transparent">
-  <Grid x:Name="MainRoot" RowDefinitions="44,*" Background="{DynamicResource BrushWindow}">
+  <!-- MainRoot's background (BrushWindow) is bound in code, per window (MainWindow.ApplyMainRootBackground): Overlay mode must be
+       able to drop the theme binding, or another window's theme re-apply repaints this Overlay grey. -->
+  <Grid x:Name="MainRoot" RowDefinitions="44,*">
     <!-- Browser-style integrated title/tab bar. On Windows the visual row is client-drawn, while a
          Win32 frame controller returns native non-client hit-test codes for caption buttons and the
          resize edge. This mirrors the Chromium/Firefox architecture rather than Avalonia system chrome. -->

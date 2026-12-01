@@ -247,8 +247,10 @@ bool DecodeCmyk(tjhandle h, const Input& in, std::uint8_t* dst, int pitch, int o
     auto guardedConvert = [&convert](int yBegin, int yEnd) { GlideGuardedCall(convert, yBegin, yEnd); };
     try { for (unsigned p = 1; p < parts && static_cast<int>(p) * chunk < outH; ++p) workers.emplace_back(guardedConvert, static_cast<int>(p) * chunk, std::min(outH, static_cast<int>(p + 1) * chunk)); }
     catch (...) { for (unsigned p = static_cast<unsigned>(workers.size()) + 1; p < parts && static_cast<int>(p) * chunk < outH; ++p) convert(static_cast<int>(p) * chunk, std::min(outH, static_cast<int>(p + 1) * chunk)); }
-    convert(0, std::min(outH, chunk));
+    GlideCallerShare share; // 5.2.7: the join always runs (GlideGuard.h)
+    share.Run(convert, 0, std::min(outH, chunk));
     for (auto& w : workers) w.join();
+    share.Finish(&helpers);
     return true;
 }
 
@@ -495,8 +497,10 @@ bool DecodeFrame(tjhandle handle, const Input& in, const Header& hdr, std::uint8
     std::vector<std::thread> workers;
     try { for (unsigned b = 1; b < bands; ++b) workers.emplace_back([&run, &good](unsigned i) { if (!GlideGuardedCall(run, i)) good = false; }, b); }
     catch (...) { good = false; }
-    run(0);
+    GlideCallerShare share; // 5.2.7: the join always runs (GlideGuard.h)
+    share.Run(run, 0u);
     for (auto& w : workers) w.join();
+    share.Finish(&helpers);
     return good;
 }
 }

@@ -128,8 +128,10 @@ public sealed class CrashIssue7HardeningTests : IDisposable
             var head = decoder.Substring(at, Math.Min(500, decoder.Length - at));
             Assert.Contains("NeverToWic(path)", head, StringComparison.Ordinal);
         }
-        // The stream mode reads the engine's PNG with Microsoft's own WIC decoder only.
-        Assert.Contains("CreateDecoderFromStream(comStream, &GUID_VendorMicrosoft,", File.ReadAllText(RepositoryFile("native", "Glide.Native", "GlidePdf.cpp")), StringComparison.Ordinal);
+        // The stream mode reads the engine's PNG with Microsoft's own WIC decoder only (5.2.7: by its CLSID; a vendor GUID is only a preference).
+        var pdfNative = File.ReadAllText(RepositoryFile("native", "Glide.Native", "GlidePdf.cpp"));
+        Assert.Contains("CoCreateInstance(CLSID_WICPngDecoder, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&decoder))", pdfNative, StringComparison.Ordinal);
+        Assert.DoesNotContain("CreateDecoderFromStream(", pdfNative, StringComparison.Ordinal);
     }
 
     // ---- burst control ---------------------------------------------------------------------------------------------------------

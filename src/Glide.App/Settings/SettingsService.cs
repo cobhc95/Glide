@@ -60,6 +60,7 @@ internal static class SettingsService
             _current = snapshot;
         }
         ThumbnailCacheSettings.Apply(snapshot);
+        Glide.Imaging.DecodeIsolation.SetMode(snapshot.SeparateProcessDecoding); // 5.2.7: process-wide, read at the next decode
         Changed?.Invoke(null, new SettingsChangedEventArgs(previous, snapshot, delta));
     }
 

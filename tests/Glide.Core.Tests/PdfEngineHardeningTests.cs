@@ -296,7 +296,8 @@ public sealed class PdfEngineHardeningTests : IDisposable
         var wait = Between(pdf, "LoadWait WaitForOperation(", "// ---- engine objects");
         // After Cancel() (or a "Canceled" nobody asked for) only the Completed handler confirms the end.
         Assert.Contains("const bool endedOnItsOwn = !cancelRequested && status != ABI::Windows::Foundation::AsyncStatus::Canceled;", wait, StringComparison.Ordinal);
-        Assert.Contains("const bool confirmed = endedOnItsOwn || (finished && finished->load());", wait, StringComparison.Ordinal);
+        // 5.2.7: with a handler registered it confirms every end (Completed and Error too), not only a cancelled one.
+        Assert.Contains("const bool confirmed = finished ? finished->load() : endedOnItsOwn;", wait, StringComparison.Ordinal);
         // Every way to Stuck counts in the stuck-load count.
         var stuckReturns = System.Text.RegularExpressions.Regex.Matches(wait, @"return LoadWait::Stuck;").Count;
         var counted = System.Text.RegularExpressions.Regex.Matches(wait, @"g_stuckLoads\.fetch_add\(1\);").Count;

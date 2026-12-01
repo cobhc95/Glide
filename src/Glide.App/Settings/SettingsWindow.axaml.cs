@@ -528,6 +528,7 @@ public partial class SettingsWindow : Window
             SelectByText(InitialQualityCombo, s.InitialImageQuality);
             SelectByText(InteractivePanQualityCombo, string.IsNullOrWhiteSpace(s.InteractivePanQuality) ? "Full quality" : s.InteractivePanQuality);
             SelectByText(ThumbnailLanesCombo, Glide.Core.Settings.ThumbnailLanesSetting.Normalize(s.ThumbnailLanes));
+            SelectByText(SeparateProcessDecodingCombo, Glide.Imaging.DecodeIsolation.Normalize(s.SeparateProcessDecoding));
             SelectByText(SpeedBoostTrayIconCombo, App.EffectiveTrayIconMode(s));
             AdaptivePreviewDelayBox.Value = s.AdaptivePreviewDelayMs;
             PrefetchDepthBox.Value = Math.Clamp(s.PrefetchDepth, 1, 30);
@@ -781,6 +782,7 @@ public partial class SettingsWindow : Window
         state.PerformanceUserCustom = string.Equals(state.InitialImageQuality, "User custom", StringComparison.OrdinalIgnoreCase);
         state.InteractivePanQuality = SelectedText(InteractivePanQualityCombo, "Full quality");
         state.ThumbnailLanes = SelectedText(ThumbnailLanesCombo, Glide.Core.Settings.ThumbnailLanesSetting.Automatic);
+        state.SeparateProcessDecoding = Glide.Imaging.DecodeIsolation.Normalize(SelectedText(SeparateProcessDecodingCombo, Glide.Imaging.DecodeIsolation.Automatic));
         state.SpeedBoostTrayIcon = SelectedText(SpeedBoostTrayIconCombo, "Always");
         state.ShowTrayIcon = !string.Equals(state.SpeedBoostTrayIcon, "Never", StringComparison.OrdinalIgnoreCase);
         state.AdaptivePreviewDelayMs = (int)(AdaptivePreviewDelayBox.Value ?? 20);
@@ -2409,7 +2411,7 @@ public partial class SettingsWindow : Window
         M("performance.interactivePanQuality", InteractivePanQualityCombo);
         M("performance.sequentialReads", SequentialReadCheck); M("performance.prefetch", PrefetchCheck); M("performance.backgroundRefinement", BackgroundRefinementCheck);
         M("performance.speedBoost", SpeedBoostCheck); M("performance.speedBoostTrayIcon", SpeedBoostTrayIconCombo); M("performance.startWithWindowsInBackground", StartWithWindowsInBackgroundCheck);
-        M("performance.purgeOnMinimize", PurgeCacheCheck); M("performance.trimWhenIdle", TrimWhenIdleCheck); M("performance.thumbnailLanes", ThumbnailLanesCombo); M("performance.thumbnailPrepareFolder", ThumbnailPrepareFolderCheck); M("developer.startupDiagnostics", StartupDiagnosticsCheck); M("performance.prefetchDepth", PrefetchDepthBox);
+        M("performance.purgeOnMinimize", PurgeCacheCheck); M("performance.trimWhenIdle", TrimWhenIdleCheck); M("performance.thumbnailLanes", ThumbnailLanesCombo); M("performance.separateProcessDecoding", SeparateProcessDecodingCombo); M("performance.thumbnailPrepareFolder", ThumbnailPrepareFolderCheck); M("developer.startupDiagnostics", StartupDiagnosticsCheck); M("performance.prefetchDepth", PrefetchDepthBox);
         M("performance.prefetchSiblingFolders", PrefetchSiblingFoldersCheck); M("performance.prefetchSiblingFolderCount", PrefetchSiblingFolderCountBox);
         M("performance.cacheItems", CacheItemsBox); M("performance.compressedCacheMb", CompressedCacheMbBox); M("performance.decodedCacheMb", DecodedCacheMbBox); M("performance.rapidPreviewSize", RapidPreviewBox); M("performance.rapidBrowsePreviewSize", RapidBrowsePreviewBox); M("performance.progressiveColor", ProgressiveColorCheck);
         M("overlay.wholeAppAlwaysStart", WholeAppOverlayAlwaysStartCheck); M("overlay.wholeAppWindowedInteractions", WholeAppOverlayWindowedInteractionsCheck); M("overlay.wholeAppShowDragStrip", WholeAppOverlayShowDragStripCheck); M("overlay.wholeAppTopCentreGrip", WholeAppOverlayTopCentreGripCheck); M("overlay.wholeAppLockPosition", WholeAppOverlayLockPositionCheck);

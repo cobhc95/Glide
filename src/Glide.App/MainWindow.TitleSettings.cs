@@ -601,10 +601,7 @@ public partial class MainWindow
         // background on MainRoot instead. This is required for true PNG/WebP alpha in Overlay.
         Background = Brushes.Transparent;
         TransparencyBackgroundFallback = Brushes.Transparent;
-        if (_wholeAppOverlayMode)
-            MainRoot.Background = Brushes.Transparent;
-        else if (Application.Current?.Resources["BrushWindow"] is IBrush normalWindowBrush)
-            MainRoot.Background = normalWindowBrush;
+        ApplyMainRootBackground();
         if (_homeSurface is not null)
         {
             ApplyWelcomeLayout();

@@ -110,7 +110,8 @@ public static partial class DecodeCrashGuard
             {
                 Directory.CreateDirectory(root);
                 LoadStore(root);
-                var report = ReadEndedSessions(root);
+                var inFlight = new List<(string Path, string Kind)>();
+                var report = ReadEndedSessions(root, inFlight);
                 SaveStore(root);
                 LastStartupReport = report?.Text;
                 if (report is { } ended)
@@ -118,11 +119,15 @@ public static partial class DecodeCrashGuard
                 OpenJournal(root);
                 _versionTag = versionTag;
                 Volatile.Write(ref _root, root);
+                // 5.2.7: crash-loop protection: the engines that had work in flight when a session ended unexpectedly are moved to the
+                // separate decode process, or switched off, before this session's first decode (DecodeIsolation).
+                DecodeIsolation.EvaluateStartup(root, inFlight, versionTag);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
             {
                 // Without its folder the guard stays off; decoding works as before.
             }
+            finally { DecodeIsolation.MarkEvaluated(); }
         }
     }
 
@@ -170,6 +175,7 @@ public static partial class DecodeCrashGuard
         NativeFaultOverrideForTests = null;
         Interlocked.Exchange(ref _slotMask, 0);
         Interlocked.Exchange(ref _recentNext, -1);
+        DecodeIsolation.ResetForTests(); // 5.2.7: crash-loop protection read from a test journal must not leak into other tests
     }
 
     /// <summary>True when <paramref name="path"/> (this version of it) is skipped after it ended or faulted a decode.</summary>
@@ -363,7 +369,7 @@ public static partial class DecodeCrashGuard
     /// the reporter of issue #7 had nothing in crash.log), and the decodes that finished in its last <see cref="RecentWindow"/> are
     /// listed as "recent" for reference. Recent files are never made suspects or skipped: they finished.
     /// </summary>
-    private static EndedSessionReport? ReadEndedSessions(string root)
+    private static EndedSessionReport? ReadEndedSessions(string root, List<(string Path, string Kind)> inFlight)
     {
         StringBuilder? report = null;
         var whileDecoding = false;
@@ -381,6 +387,7 @@ public static partial class DecodeCrashGuard
             report ??= new StringBuilder();
             if (report.Length > 0) report.AppendLine();
             var running = journal.Running;
+            foreach (var decode in running) inFlight.Add((decode.Path, decode.Kind));
             if (running.Count == 0)
             {
                 report.Append("Glide's previous session ended unexpectedly (it crashed, or Task Manager, Setup or Windows closed it); no file was being decoded.").AppendLine();
@@ -605,7 +612,9 @@ public static partial class DecodeCrashGuard
     }
 
     // The caller's kind, one byte per slot.
-    private static readonly string[] Kinds = ["decode", "thumbnail", "view", "pdf", "shell", "probe", "svg"];
+    // 5.2.7: "worker" = a call this process handed to the separate decode process (it waits; the engine runs elsewhere). Crash-loop
+    // protection never counts it against an in-process engine. New kinds only go at the end (the journal stores the index).
+    private static readonly string[] Kinds = ["decode", "thumbnail", "view", "pdf", "shell", "probe", "svg", "worker"];
     private static byte KindCode(string kind)
     {
         var index = Array.IndexOf(Kinds, kind);
@@ -662,7 +671,8 @@ public static partial class DecodeCrashGuard
         try
         {
             var version = versionTag is null ? "" : $" v{versionTag}";
-            File.AppendAllText(Path.Combine(root, "crash.log"), $"[{DateTime.UtcNow:O}] {kind}{version}{Environment.NewLine}{detail}{Environment.NewLine}{Environment.NewLine}");
+            // 5.2.7 (review): which process wrote it (pid, start time, ui / helper), path-free, like the native entries.
+            File.AppendAllText(Path.Combine(root, "crash.log"), $"[{DateTime.UtcNow:O}] {kind}{version}{NativeProcessSupport.IdentityText}{Environment.NewLine}{detail}{Environment.NewLine}{Environment.NewLine}");
         }
         catch { /* the crash log is evidence only */ }
     }

@@ -162,6 +162,10 @@ internal static class PdnDecoder
         if (probe) cap = ProbeGzipBytes;
         else if (ManagedCodecSupport.IsValidDimensions(header.Width, header.Height) && header.LayerCount is > 0 and <= MaxLayers)
             cap = Math.Min(cap, (long)header.Width * header.Height * 4 * header.LayerCount + (16L << 20));
+        // 5.2.7: deflate expands at most ~1032:1, so a small file never needs a large reservation. Without a header (Paint.NET 2.0) the
+        // cap stayed at 1 GiB, and the memory check below then refused a file of a few hundred bytes whenever less than 2 GiB was free
+        // (the cause of PdnDecoderTests' failures in full test runs, which left little memory free for a moment).
+        if (!probe) cap = Math.Min(cap, (long)(data.Length - body) * MaxDeflateRatio + (64L << 10));
         if (!probe && !DecodeMemoryGuard.FitsAvailableMemory(cap, DecodeMemoryGuard.GetSnapshot())) return false;
         if (!TryGunzipPrefix(data[body..], cap, allowPartial: probe, out var bytes)) return false;
         inflated = bytes;

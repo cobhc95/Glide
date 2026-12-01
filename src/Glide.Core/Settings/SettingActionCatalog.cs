@@ -99,6 +99,7 @@ public static class SettingActionCatalog
         ["caption.fullscreenMaximize"] = "Per-button caption configuration; see caption.windowedMaximize.",
         ["caption.fullscreenClose"] = "Per-button caption configuration; see caption.windowedClose.",
         ["performance.thumbnailLanes"] = "A capacity choice for the thumbnail decoder (clamped by memory), not something to cycle from a hotkey.",
+        ["performance.separateProcessDecoding"] = "A stability policy (where PDFs and Windows thumbnails are drawn), not a view toggle; cycling it from a hotkey would restart the helper process.",
         ["performance.thumbnailPrepareFolder"] = "A background-work policy of the Explorer tab next to the lanes choice; not a view toggle.",
         ["explorer.thumbnailCache"] = "A disk-cache policy next to a size limit and a Clear button; turning it off from a hotkey would not delete anything and is not a view toggle.",
         ["windows.explorerThumbnails"] = "Shell thumbnail provider: applied by the thumbnail card's own Apply button, which re-registers the shell extension.",

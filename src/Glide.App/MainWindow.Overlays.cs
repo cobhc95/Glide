@@ -55,19 +55,7 @@ public partial class MainWindow
             Background = Brushes.Transparent, BorderThickness = new Thickness(0),
             Opacity = 0.01, Focusable = false, ZIndex = 2
         };
-        closeHit.Click += (_, _) =>
-        {
-            // Whole-app Overlay X is a real close affordance, not a mode toggle.
-            // If this process owns multiple Glide windows, closing Overlay exits the entire
-            // current Glide application/session exactly as requested.
-            // It must not divert into Speed Boost standby: before 5.0.8 the forced shutdown's Closing
-            // handler put the window into standby, which kept the broker acknowledging launches while
-            // the process exited, so the next launch forwarded to a dying process and vanished.
-            if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime)
-                App.ShutdownApplication("whole_app_overlay_close");
-            else
-                Close();
-        };
+        closeHit.Click += (_, _) => CloseFromWholeAppOverlay();
 
         // Opacity grab area. Not an Avalonia Slider: its own track/thumb geometry differed from the drawn pill,
         // so the dot lagged the pointer, a click paged the value and the 1 px thumb was hard to grab (round 3 #22).
@@ -195,6 +183,54 @@ public partial class MainWindow
         _wholeAppOverlayControlsHost = host;
         return host;
     }
+
+    // ---- per-window background and close ----------------------------------------------------------------------
+
+    private IDisposable? _mainRootThemeBackground;
+
+    /// <summary>
+    /// MainRoot paints the theme's BrushWindow, except in Overlay mode where it is see-through. The theme brush is a binding this
+    /// window owns (not a XAML DynamicResource): a local Transparent did not end a XAML resource binding, so when ANOTHER Glide
+    /// window re-applied the theme (ThemePaletteApplier replaces the application-wide brushes: a second picture opening, Settings,
+    /// that window entering Overlay) the binding fired here again and this Overlay turned grey. Overlay mode disposes the binding.
+    /// </summary>
+    private void ApplyMainRootBackground()
+    {
+        if (_wholeAppOverlayMode)
+        {
+            _mainRootThemeBackground?.Dispose();
+            _mainRootThemeBackground = null;
+            MainRoot.Background = Brushes.Transparent;
+            return;
+        }
+        _mainRootThemeBackground ??= MainRoot.Bind(Panel.BackgroundProperty,
+            MainRoot.GetResourceObservable("BrushWindow", value => value as IBrush ?? Brushes.Black));
+    }
+
+    /// <summary>Tests: replaces <see cref="App.ShutdownApplication"/> (which would end the test host) and stands for the desktop lifetime.</summary>
+    internal Action<string>? ApplicationShutdownForTests { get; set; }
+
+    /// <summary>
+    /// Overlay mode's X closes this window. Only when it is the last Glide window of the process does it end the application
+    /// (unchanged single-window behaviour; it must not divert into Speed Boost standby: before 5.0.8 the forced shutdown's
+    /// Closing handler put the window into standby, which kept the broker acknowledging launches while the process exited).
+    /// It used to shut the application down whenever the desktop lifetime was present, closing every other Glide window too.
+    /// </summary>
+    private void CloseFromWholeAppOverlay()
+    {
+        var desktopLifetime = ApplicationShutdownForTests is not null ||
+                              Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime;
+        var otherWindows = Platform.GlideWindowRegistry.Snapshot().Count(w => !ReferenceEquals(w, this) && w.IsVisible);
+        var endsApplication = WholeAppOverlayCloseEndsApplication(desktopLifetime, otherWindows);
+        _diagnostics.Write("window", "whole_app_overlay_close", new { otherWindows, endsApplication });
+        if (!endsApplication) { Close(); return; }
+        if (ApplicationShutdownForTests is { } seam) seam("whole_app_overlay_close");
+        else App.ShutdownApplication("whole_app_overlay_close");
+    }
+
+    /// <summary>The Overlay X ends the application only for the last open Glide window of this process.</summary>
+    internal static bool WholeAppOverlayCloseEndsApplication(bool desktopLifetime, int otherOpenGlideWindows)
+        => desktopLifetime && otherOpenGlideWindows == 0;
 
     // ---- corner grip and edge handles: resize the real window like a picture-in-picture overlay ------------------
 
@@ -899,7 +935,7 @@ public partial class MainWindow
         TransparencyLevelHint = new[] { WindowTransparencyLevel.Transparent };
         TransparencyBackgroundFallback = Brushes.Transparent;
         Background = Brushes.Transparent;
-        MainRoot.Background = Brushes.Transparent;
+        ApplyMainRootBackground();
         WorkspaceLayer.Background = Brushes.Transparent;
         ImageView.Background = Brushes.Transparent;
         Viewport.SetBackgroundFillSuppressed(true);
@@ -947,10 +983,7 @@ public partial class MainWindow
         // Restore normal UI opacity on the inner visual root only. The native top-level stays
         // transparent-capable permanently; this is what preserves per-pixel image alpha when
         // Overlay is entered again without recreating the HWND.
-        if (Application.Current?.Resources["BrushWindow"] is IBrush normalWindowBrush)
-            MainRoot.Background = normalWindowBrush;
-        else
-            MainRoot.Background = Brushes.Black;
+        ApplyMainRootBackground();
         WorkspaceLayer.Background = null;
         ImageView.Background = null;
         // Keep the top-level permanently transparency-capable. The normal theme paints an opaque

@@ -23,8 +23,15 @@ public static partial class SvgTileRenderer
     /// <summary>Largest document sent to Direct2D (larger or compressed documents take the Svg.Skia route).</summary>
     private const int MaxDirect2DBytes = 4 * 1024 * 1024;
 
-    /// <summary>Switch for tests and diagnostics (environment <c>GLIDE_SVG_D2D=0</c> turns the Direct2D route off for the process).</summary>
-    public static bool Direct2DEnabled { get; set; } = !string.Equals(Environment.GetEnvironmentVariable("GLIDE_SVG_D2D"), "0", StringComparison.Ordinal);
+    /// <summary>
+    /// Switch for tests and diagnostics. 5.2.7 (GitHub issue #7): OFF by default; environment <c>GLIDE_SVG_D2D=1</c> turns the Direct2D
+    /// route back on for the process. Each Direct2D render created and destroyed its own software (WARP) Direct3D device, the device
+    /// churn 5.2.6 removed for PDFs (WARP compiles its rasteriser into heap memory; a device torn down while a rasteriser thread still
+    /// ran that code makes the CPU execute freed memory, the reporter's "no module" crash). Svg.Skia draws every SVG already (the
+    /// viewer's renderer, behind <see cref="SvgSafety"/>, on its 64 MB stack): it is slower for path-heavy files (about 200 ms against
+    /// 25 ms) but runs no native engine at all, and the start-up warm-up no longer creates a WARP device either.
+    /// </summary>
+    public static bool Direct2DEnabled { get; set; } = string.Equals(Environment.GetEnvironmentVariable("GLIDE_SVG_D2D"), "1", StringComparison.Ordinal);
 
     /// <summary>
     /// 5.2.5 (GitHub issue #7): Direct2D renders at once. Each one creates a software (WARP) Direct3D device, whose rasteriser runs

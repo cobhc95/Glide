@@ -964,8 +964,10 @@ bool DecodeUnit(const LevelJob& job, u64 unit, Scratch& s, unsigned innerThreads
         };
         try { for (u32 b = chunk; b < rows; b += chunk) workers.emplace_back(guardedPart, b, std::min(rows, b + chunk)); }
         catch (...) { good = false; }
-        part(0, std::min(rows, chunk));
+        GlideCallerShare share; // 5.2.7: the join always runs (GlideGuard.h)
+        share.Run(part, 0u, std::min(rows, chunk));
         for (auto& w : workers) w.join();
+        share.Finish(&innerHelpers);
         return good;
     }
     convert(0, rows, s);
@@ -1022,8 +1024,10 @@ bool DecodeLevel(const LevelJob& job, unsigned maxThreads)
     std::vector<std::thread> workers;
     try { for (unsigned t = 1; t < threads; ++t) workers.emplace_back(guardedWork); }
     catch (...) { } // fewer threads than planned: the work counter still hands every group to someone
-    work();
+    GlideCallerShare share; // 5.2.7: the join always runs (GlideGuard.h)
+    share.Run(work);
     for (auto& w : workers) w.join();
+    share.Finish(&helpers);
     return ok;
 }
 

@@ -149,6 +149,7 @@ public static partial class PdfPageRenderer
         SelectedPages.Clear();
         Timeout = DefaultTimeout;
         CallOverrideForTests = null;
+        WorkerCallOverrideForTests = null;
         SlotWait = TimeSpan.FromSeconds(30);
         Gate = NewGate(); // workers of an earlier test release into the old gate
         if (_mode != PdfEngineOptions.Mode) SetModeForTests(PdfEngineOptions.Mode);
@@ -313,7 +314,18 @@ public static partial class PdfPageRenderer
     private static NativeOutcome? Run(string path, int page, int destWidth, int destHeight, bool fit = false)
     {
         // 5.2.6: GLIDE_PDF_MODE=off: no PDF rendering at all, and no other route either (a PDF never reaches the Windows Shell).
-        if (CallOverrideForTests is null && (_mode == PdfEngineMode.Off || !EngineUsable())) return null;
+        if (CallOverrideForTests is null && _mode == PdfEngineMode.Off) return null;
+        if (ProcessShutdown.IsShuttingDown) return null; // 5.2.7: no new native work while Glide closes
+        // 5.2.7 (GitHub issue #7): by default the Windows PDF engine runs in the separate decode process, not in Glide's (DecodeIsolation).
+        if (CallOverrideForTests is null)
+        {
+            switch (DecodeIsolation.RouteFor(DecodeEngine.Pdf))
+            {
+                case DecodeRoute.Off: return null;
+                case DecodeRoute.Worker: return RunInWorker(path, page, destWidth, destHeight, fit);
+            }
+            if (!EngineUsable()) return null;
+        }
         var bytes = DocumentLength(path);
         // 5.2.5: the slot is taken here and handed to the worker, which keeps it until the engine returns (ShellPreviewGuard.TryRun).
         if (!ShellPreviewGuard.TryRun<NativeOutcome>(path,
@@ -322,6 +334,57 @@ public static partial class PdfPageRenderer
             return null;
         Remember(path, page, outcome);
         return outcome;
+    }
+
+    /// <summary>Test seam: the decode-process call for a request instead of the real process; null = the real one.</summary>
+    internal static Func<DecodeWorkerRequest, (DecodeWorkerOutcome Outcome, DecodeWorkerResponse? Response)>? WorkerCallOverrideForTests { get; set; }
+
+    /// <summary>
+    /// 5.2.7: one render in the separate decode process, under the same render gate as the in-process route (the PDFs drawn at once, a
+    /// wait for a slot outside the scheduler's time limit). The process answers with the page facts and the picture; a restart of the
+    /// process (another file crashed it) answers "engine busy" (the tile tries again later), a file that crashed or hung the process
+    /// is refused (the tile keeps its PDF glyph, the viewer shows "can't display").
+    /// </summary>
+    private static NativeOutcome? RunInWorker(string path, int page, int destWidth, int destHeight, bool fit)
+    {
+        if (!IsPdfPath(path) || ShellPreviewGuard.IsKnownTimedOut(path) || DecodeCrashGuard.IsSkipped(path)) return null;
+        var token = ShellPreviewGuard.AmbientToken;
+        var ticket = Gate.TryEnter(DocumentLength(path), SlotWait, token);
+        if (ticket is null) return null;
+        DecodeWorkerOutcome outcome;
+        DecodeWorkerResponse? response;
+        var request = new DecodeWorkerRequest(0, DecodeWorkerEngine.Pdf, path, Math.Max(0, page), Math.Max(0, destWidth), Math.Max(0, destHeight), fit);
+        if (WorkerCallOverrideForTests is { } fake)
+        {
+            try { (outcome, response) = fake(request); }
+            finally { ticket.Dispose(); }
+        }
+        // 5.2.7 (review): the call owns the render slot from here on and gives it back only when the decode process answered or was
+        // ended, also when this caller gave up (cancelled): a page the user scrolled away from still counts until it is really done.
+        else outcome = DecodeWorkerClient.Shared.Call(DecodeWorkerEngine.Pdf, path, request.Page, request.Width, request.Height, fit,
+            Timeout + TimeSpan.FromSeconds(6), token, out response, slot: ticket, target: NativeImageDecoder.BitmapTarget);
+        NativeOutcome result;
+        switch (outcome)
+        {
+            case DecodeWorkerOutcome.Answered when response is not null:
+                result = new NativeOutcome
+                {
+                    Status = response.Status,
+                    Info = new PdfPageInfo(Math.Clamp(response.PageCount, 0, 1_000_000), response.WidthDips, response.HeightDips),
+                };
+                if (response.Target is Bitmap direct) result.Bitmap = direct;
+                else if (response.Pixels is { } pixels && NativeImageDecoder.TryCreateBitmapFromPixels(pixels, response.PixelWidth, response.PixelHeight, out var bitmap))
+                    result.Bitmap = bitmap;
+                else if (result.Status == 1) result.Status = 0;
+                break;
+            case DecodeWorkerOutcome.Retry:
+                result = new NativeOutcome { Status = 4 }; // "engine busy": not a failed file, decoded again the next time it is shown
+                break;
+            default:
+                return null;
+        }
+        Remember(path, page, result);
+        return result;
     }
 
     private static long DocumentLength(string path)
@@ -387,7 +450,11 @@ public static partial class PdfPageRenderer
             $"The Windows PDF engine did not confirm that {stuckLoads - logged} cancelled load(s) ended; Glide left everything they use alone (not freed). {DiagnosticState()}");
     }
 
-    /// <summary>5.2.6: one line about the PDF engine for crash.log ("pdf_mode=shared pdf_engine=ready pdf_engine_draws=12 pdf_stuck_loads=0 pdf_max=2").</summary>
+    /// <summary>
+    /// 5.2.6: one line about the PDF engine for crash.log ("pdf_mode=shared pdf_engine=ready pdf_engine_draws=12 pdf_stuck_loads=0 pdf_max=2").
+    /// 5.2.7 (review): plus the WARP devices per route (so a log never shows "1 device" for a folder that used per-render devices) and the
+    /// apartments of the engine and render threads (0 STA, 1 MTA, -1 unknown) with the renders refused for a wrong apartment.
+    /// </summary>
     public static string DiagnosticState()
     {
         try
@@ -395,7 +462,10 @@ public static partial class PdfPageRenderer
             GlidePdfEngineStats(out var creations, out var draws, out _, out var faulted, out var stuck);
             GlidePdfEngineState(out var engineStuck, out _);
             var engine = faulted != 0 ? "faulted" : engineStuck != 0 ? "stuck" : creations > 0 ? "ready" : "not-created";
-            return $"pdf_mode={PdfEngineOptions.ModeName(_mode)} pdf_engine={engine} pdf_engine_draws={draws} pdf_stuck_loads={stuck} pdf_max={MaxConcurrentRenders}";
+            var routes = RouteStats();
+            return $"pdf_mode={PdfEngineOptions.ModeName(_mode)} pdf_engine={engine} pdf_engine_draws={draws} pdf_stuck_loads={stuck} pdf_max={MaxConcurrentRenders} " +
+                   $"pdf_devices=shared:{routes.Shared},perrender:{routes.PerRender},fallback:{routes.Fallback},stream:{routes.Stream} " +
+                   $"pdf_apartment=engine:{routes.EngineApartment},render:{routes.RenderApartment},refused:{routes.Refused}";
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
@@ -419,49 +489,60 @@ public static partial class PdfPageRenderer
         if (outcome.Status is 1 or 4) facts.Sizes[page] = (outcome.Info.WidthDips, outcome.Info.HeightDips); // a busy engine measured the page too
     }
 
-    private static unsafe NativeOutcome? NativeCall(string path, int page, int destWidth, int destHeight, bool fit)
+    private static NativeOutcome? NativeCall(string path, int page, int destWidth, int destHeight, bool fit)
     {
+        var status = RenderRaw(path, page, destWidth, destHeight, fit, out var image, out var info);
+        var outcome = new NativeOutcome { Status = status, Info = info };
+        if (image.Data == IntPtr.Zero) return outcome;
+        // Takes the pixels (and always frees the native buffer, whatever the status).
+        if (NativeImageDecoder.TryCreateBitmapFromNative(image, status, out var created)) outcome.Bitmap = created;
+        else if (status == 1) outcome.Status = 0;
+        return outcome;
+    }
+
+    /// <summary>
+    /// The native render itself, without a bitmap (5.2.7: also what the separate decode process runs): the engine's status, the page facts
+    /// and the native pixels (<paramref name="image"/>; the caller frees them with <see cref="NativeImageDecoder.RawGlideFreeBuffer"/>).
+    /// The file is read into memory here (never held open, never blocks a delete).
+    /// </summary>
+    internal static unsafe int RenderRaw(string path, int page, int destWidth, int destHeight, bool fit, out NativeImageDecoder.NativeDecodedImage image, out PdfPageInfo info)
+    {
+        image = default;
+        info = default;
+        if (!IsPdfPath(path) || _mode == PdfEngineMode.Off) return 0;
         byte[] document;
         try
         {
             // Same sharing as every other user-image read: never block a delete or rename of the open file.
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan);
-            if (file.Length < 8 || file.Length > MaxDocumentBytes) return new NativeOutcome { Status = 0 };
+            if (file.Length < 8 || file.Length > MaxDocumentBytes) return 0;
             document = new byte[file.Length];
             file.ReadExactly(document);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return new NativeOutcome { Status = 0 }; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 0; }
 
         EnsureNativeMode();
         try
         {
             int status;
-            NativeImageDecoder.NativeDecodedImage image;
-            NativePageInfo info;
+            NativePageInfo native;
             fixed (byte* data = document)
             {
                 status = fit
                     ? GlidePdfRenderPageFit(data, (uint)document.Length, (uint)Math.Max(0, page), (uint)Math.Max(1, destWidth), (uint)Math.Max(1, destHeight),
-                        (float)NominalScale, MaxLongestSide, out image, out info)
-                    : GlidePdfRenderPage(data, (uint)document.Length, (uint)Math.Max(0, page), (uint)Math.Max(0, destWidth), (uint)Math.Max(0, destHeight), out image, out info);
+                        (float)NominalScale, MaxLongestSide, out image, out native)
+                    : GlidePdfRenderPage(data, (uint)document.Length, (uint)Math.Max(0, page), (uint)Math.Max(0, destWidth), (uint)Math.Max(0, destHeight), out image, out native);
             }
             GlidePdfEngineState(out var engineStuck, out var stuckAfter);
             NoteStuckLoads(stuckAfter);
             NoteEngineStuck(engineStuck != 0);
-            var outcome = new NativeOutcome
-            {
-                Status = status,
-                Info = new PdfPageInfo((int)Math.Min(info.PageCount, 1_000_000u), info.Width, info.Height),
-            };
-            if (image.Data == IntPtr.Zero) return outcome;
-            // Takes the pixels (and always frees the native buffer, whatever the status).
-            if (NativeImageDecoder.TryCreateBitmapFromNative(image, status, out var created)) outcome.Bitmap = created;
-            else if (status == 1) outcome.Status = 0;
-            return outcome;
+            info = new PdfPageInfo((int)Math.Min(native.PageCount, 1_000_000u), native.Width, native.Height);
+            return status;
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
-            return new NativeOutcome { Status = 0 };
+            image = default;
+            return 0;
         }
     }
 
@@ -527,6 +608,59 @@ public static partial class PdfPageRenderer
 
     [LibraryImport("Glide.Native", EntryPoint = "GlidePdfEngineStats")]
     private static partial int GlidePdfEngineStats(out int creations, out int draws, out uint engineThreadId, out int faulted, out int stuckLoads);
+
+    /// <summary>5.2.7 (review): devices created per route and the apartments of the PDF threads (native counters).</summary>
+    internal static (int Shared, int PerRender, int Fallback, int Stream, int EngineApartment, int RenderApartment, int Refused) RouteStats()
+    {
+        GlidePdfRouteStats(out var shared, out var perRender, out var fallback, out var stream, out var engineApartment, out var renderApartment, out var refused);
+        return (shared, perRender, fallback, stream, engineApartment, renderApartment, refused);
+    }
+
+    /// <summary>
+    /// 5.2.7 (review): in the decode helper a render that finds the shared engine stuck in a hung draw answers "busy" instead of creating
+    /// more WARP devices beside it (the supervisor ends the helper once the hung draw passes its limit). In Glide's own process at most
+    /// one fallback device exists at a time.
+    /// </summary>
+    public static void UseHelperStuckPolicy()
+    {
+        try { _ = GlidePdfSetStuckPolicy(1); }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException) { }
+    }
+
+    /// <summary>Tests: the native engine's stuck mark, evaluated now (GlidePdfEngineState).</summary>
+    internal static bool NativeEngineStuckForTests()
+    {
+        GlidePdfEngineState(out var stuck, out _);
+        return stuck != 0;
+    }
+
+    /// <summary>Tests: sets the stuck policy (0 = in-process bounded fallback, 1 = helper "busy"); returns the previous one.</summary>
+    internal static int SetStuckPolicyForTests(int policy) => GlidePdfSetStuckPolicy(policy);
+
+    /// <summary>Tests: the native clock (0 = the real GetTickCount64 again).</summary>
+    internal static void SetNativeClockForTests(ulong ticks) => GlideSetTestClock(ticks);
+
+    [LibraryImport("Glide.Native", EntryPoint = "GlidePdfSetStuckPolicy")]
+    private static partial int GlidePdfSetStuckPolicy(int policy);
+
+    [LibraryImport("Glide.Native", EntryPoint = "GlidePdfRouteStats")]
+    private static partial int GlidePdfRouteStats(out int sharedDevices, out int perRenderDevices, out int fallbackDevices, out int streamRenders,
+        out int engineApartment, out int renderApartment, out int apartmentRefused);
+
+    [LibraryImport("Glide.Native", EntryPoint = "GlideSetTestClock")]
+    private static partial void GlideSetTestClock(ulong ticks);
+
+    /// <summary>Tests: renders page 0 of <paramref name="document"/> on the calling thread (its apartment as it is); the native status.</summary>
+    internal static unsafe int RenderOnThisThreadForTests(byte[] document, int width, int height)
+    {
+        EnsureNativeMode();
+        fixed (byte* data = document)
+        {
+            var status = GlidePdfRenderPageFit(data, (uint)document.Length, 0, (uint)width, (uint)height, (float)NominalScale, MaxLongestSide, out var image, out _);
+            if (image.Data != IntPtr.Zero) NativeImageDecoder.RawGlideFreeBuffer(image.Data);
+            return status;
+        }
+    }
 
     [LibraryImport("Glide.Native", EntryPoint = "GlidePdfRenderPage")]
     private static unsafe partial int GlidePdfRenderPage(byte* data, uint size, uint pageIndex, uint destWidth, uint destHeight,

@@ -1,6 +1,7 @@
 // 5.1.7 libwebp path. See GlideWebp.h.
 #include "GlideWebp.h"
 #include "GlideJpeg.h"
+#include <windows.h>
 #include <objbase.h>
 #include <webp/decode.h>
 #include <algorithm>
@@ -59,12 +60,16 @@ bool ReadStillFeatures(const MappedFile& in, WebPBitstreamFeatures& features)
 
 // Premultiplied BGRA into external memory. Threads on: libwebp overlaps the loop filter with parsing, which is most of a lossy
 // frame's cost (24 MP: 113 ms single-threaded, 65 ms threaded; a single-threaded thumbnail decode measured 90 ms against 55-69 ms).
+// 5.2.7 (GitHub issue #7): libwebp's worker thread is started by libwebp itself, outside every fault guard, and reads the mapped file
+// too. A page of a file that cannot be read (a cloud placeholder, a share or stick that went away) faults on whichever thread touches
+// it: on that thread the fault ended the process. Explorer thumbnails (where folders of cloud files are common) and files that are
+// not plainly on a local fixed drive decode on the calling thread only, which is under the export's guard.
 bool DecodeExternal(const MappedFile& in, std::uint8_t* buffer, std::uint32_t stride, std::uint32_t outWidth, std::uint32_t outHeight,
-                    bool scaled, bool fastUpsampling)
+                    bool scaled, bool fastUpsampling, bool threads)
 {
     WebPDecoderConfig config;
     if (!WebPInitDecoderConfig(&config)) return false;
-    config.options.use_threads = 1;
+    config.options.use_threads = threads ? 1 : 0;
     config.options.no_fancy_upsampling = fastUpsampling ? 1 : 0;
     config.options.bypass_filtering = fastUpsampling ? 1 : 0; // loop filter off: its effect is far below one pixel after a 4x+ reduction
     if (scaled)
@@ -89,6 +94,17 @@ bool GlideIsWebpPath(const wchar_t* path)
     if (!path) return false;
     const auto length = std::wcslen(path);
     return length >= 6 && _wcsicmp(path + length - 5, L".webp") == 0;
+}
+
+// True for a file whose pages could fail to come in while mapped: not on a local fixed drive, or a cloud / offline placeholder.
+static bool MayFailToPageIn(const wchar_t* path)
+{
+    const DWORD attributes = GetFileAttributesW(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES) return true;
+    if (attributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) return true;
+    wchar_t root[MAX_PATH] = {};
+    if (!GetVolumePathNameW(path, root, MAX_PATH)) return true;
+    return GetDriveTypeW(root) != DRIVE_FIXED;
 }
 
 bool GlideWebpDecodeBounded(const wchar_t* path, std::uint32_t maxWidth, std::uint32_t maxHeight, bool thumbnail, GlideDecodedImage* image)
@@ -117,7 +133,7 @@ bool GlideWebpDecodeBounded(const wchar_t* path, std::uint32_t maxWidth, std::ui
     if (!pixels) return false;
     // Fast chroma upsampling and no loop filter only when the picture shrinks a lot: the loss is far below one output pixel.
     const bool fast = thumbnail && scaled && (width >= outWidth * 4ull);
-    if (!DecodeExternal(in, pixels, outWidth * 4, outWidth, outHeight, scaled, fast))
+    if (!DecodeExternal(in, pixels, outWidth * 4, outWidth, outHeight, scaled, fast, !thumbnail && !MayFailToPageIn(path)))
     {
         CoTaskMemFree(pixels);
         return false;

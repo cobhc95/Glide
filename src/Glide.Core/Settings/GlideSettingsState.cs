@@ -336,6 +336,11 @@ public sealed record GlideSettingsState
     public bool BackgroundRefinement { get; set; } = true;
     public bool PurgeCacheOnMinimize { get; set; }
     public bool TrimWhenIdle { get; set; } = true;
+    /// <summary>
+    /// 5.2.7 (GitHub issue #7): "Automatic", "On" or "Off" (Settings: performance.separateProcessDecoding): where PDFs, the Windows Shell and
+    /// Windows' image decoders run (Glide.Imaging DecodeIsolation).
+    /// </summary>
+    public string SeparateProcessDecoding { get; set; } = "Automatic";
     /// <summary>5.2.0: Explorer thumbnail decode lanes, "Automatic" or a number (Settings: performance.thumbnailLanes).</summary>
     public string ThumbnailLanes { get; set; } = "Automatic";
     /// <summary>5.2.0: prepare the whole folder's thumbnails in the background (Settings: performance.thumbnailPrepareFolder).</summary>

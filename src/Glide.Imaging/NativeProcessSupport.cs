@@ -35,17 +35,46 @@ public static partial class NativeProcessSupport
     /// <summary>True when the crash capture is installed.</summary>
     public static bool CrashCaptureInstalled { get; private set; }
 
-    /// <summary>Runs once per process (the UI process, from Program.cs). Never throws.</summary>
-    public static void Start(string root, string versionTag)
+    /// <summary>5.2.7 (review): "ui" or "helper" (the decode process).</summary>
+    public static string Role { get; private set; } = "ui";
+
+    /// <summary>
+    /// 5.2.7 (review): " pid=&lt;id&gt; started=&lt;process start, UTC&gt; role=ui|helper", the same identity the native entries carry, for every
+    /// managed crash.log entry: which process wrote it and whether two entries came from one process. No path, no user name.
+    /// </summary>
+    public static string IdentityText
+    {
+        get
+        {
+            string started;
+            try
+            {
+                using var self = System.Diagnostics.Process.GetCurrentProcess();
+                started = self.StartTime.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
+            }
+            catch { started = "?"; }
+            return $" pid={Environment.ProcessId} started={started} role={Role}";
+        }
+    }
+
+    /// <summary>
+    /// Runs once per process (the UI process from Program.cs; 5.2.7: the decode helper with <paramref name="helper"/>, whose crash
+    /// entries go to the same crash.log marked role=helper and whose dumps go to crash-dumps\helper). Never throws.
+    /// </summary>
+    public static void Start(string root, string versionTag, bool helper = false)
     {
         if (Interlocked.Exchange(ref _started, 1) != 0 || !OperatingSystem.IsWindows()) return;
+        if (helper) Role = "helper";
         KeepMtaAlive();
         try
         {
             Directory.CreateDirectory(root);
-            PruneDumps(Path.Combine(root, DumpFolderName), MaxDumps - 1); // room for the next one
+            var dumps = Path.Combine(root, DumpFolderName);
+            if (helper) dumps = Path.Combine(dumps, "helper");
+            PruneDumps(dumps, MaxDumps - 1); // room for the next one
             CrashCaptureInstalled = GlideInstallCrashCapture(root, versionTag) != 0;
-            if (PdfEngineOptions.AnySet)
+            if (CrashCaptureInstalled && helper) _ = GlideSetCrashRole(1);
+            if (PdfEngineOptions.AnySet && !helper)
                 File.AppendAllText(Path.Combine(root, "crash.log"),
                     $"[{DateTime.UtcNow:O}] pdf_diagnostic_switches v{versionTag}{Environment.NewLine}" +
                     $"{PdfEngineOptions.Describe(PdfEngineOptions.Mode, PdfEngineOptions.MaxOverride)} (set in the environment; not a crash){Environment.NewLine}{Environment.NewLine}");
@@ -85,6 +114,9 @@ public static partial class NativeProcessSupport
         CrashCaptureInstalled = GlideInstallCrashCapture(folder, "selftest") != 0;
         GlideCrashCaptureSelfTestFault(kind);
     }
+
+    [LibraryImport("Glide.Native", EntryPoint = "GlideSetCrashRole")]
+    private static partial int GlideSetCrashRole(int role);
 
     [LibraryImport("Glide.Native", EntryPoint = "GlideReassertCrashCapture")]
     private static partial int GlideReassertCrashCapture();
@@ -139,6 +171,31 @@ public static partial class NativeProcessSupport
 
     [LibraryImport("Glide.Native", EntryPoint = "GlideDescribeAddress")]
     private static unsafe partial int GlideDescribeAddress(ulong address, byte* buffer, uint bufferBytes);
+
+    [LibraryImport("Glide.Native", EntryPoint = "GlideGuardDecisionForTests")]
+    private static partial int GlideGuardDecisionForTests(uint code, ulong address);
+
+    /// <summary>5.2.7 (tests): true when the native guard would NOT recover fault <paramref name="code"/> at <paramref name="address"/>.</summary>
+    internal static bool GuardRefusesForTests(uint code, nint address) => GlideGuardDecisionForTests(code, (ulong)address) != 0;
+
+    [LibraryImport("Glide.Native", EntryPoint = "GlideCallerShareSelfTest")]
+    private static partial int GlideCallerShareSelfTest(int kind, out int joined);
+
+    [LibraryImport("Glide.Native", EntryPoint = "GlideTakeNativeFault")]
+    private static unsafe partial int GlideTakeNativeFault(out uint code, out ulong offset, char* module, uint moduleChars);
+
+    /// <summary>
+    /// 5.2.7 (tests): the caller's share of a two-thread native job throws std::bad_alloc (1), faults (2) or neither (0). Returns the
+    /// export's result, whether the helper thread had finished before the call returned, and the fault code recorded on this thread (0 = none).
+    /// </summary>
+    internal static unsafe (int Result, bool Joined, uint FaultCode) CallerShareSelfTest(int kind)
+    {
+        var module = stackalloc char[64];
+        _ = GlideTakeNativeFault(out _, out _, module, 64); // a fault left by an earlier call on this thread is not this one's
+        var result = GlideCallerShareSelfTest(kind, out var joined);
+        var fault = GlideTakeNativeFault(out var code, out _, module, 64) != 0 ? code : 0u;
+        return (result, joined != 0, fault);
+    }
 
     [LibraryImport("Glide.Native", EntryPoint = "GlideHelperThreadsInUse")]
     private static partial int GlideHelperThreadsInUse(out int cap);

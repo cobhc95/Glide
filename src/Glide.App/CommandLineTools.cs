@@ -18,6 +18,22 @@ internal static class CommandLineTools
     {
         exitCode = 0;
 
+        // 5.2.7 (GitHub issue #7): the separate decode process (DecodeWorkerClient starts this executable with a hidden switch). It runs
+        // the Windows PDF engine, the Windows Shell and Windows' image decoders for the UI process, shows no window, reads no settings and
+        // ends itself the moment its pipe breaks. Its crash capture writes to the main crash.log marked role=helper (dumps in crash-dumps\helper),
+        // so the reporter has one file and a helper crash never prunes the UI process's dumps.
+        if (Glide.Imaging.DecodeWorkerHost.TryParse(args, out var workerPipe, out var workerParent))
+        {
+            // 5.2.7 (review): the helper's crash entries go to the same crash.log as Glide's own (one file for the reporter), marked
+            // role=helper with its pid and start time; its dumps go to crash-dumps\helper. A shared PDF engine stuck in a hung draw makes
+            // further PDFs "busy" here (no extra WARP devices): the supervisor ends and restarts this process instead.
+            var glideData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Glide");
+            Glide.Imaging.NativeProcessSupport.Start(glideData, AppVersion.DiagnosticTag, helper: true);
+            Glide.Imaging.PdfPageRenderer.UseHelperStuckPolicy();
+            exitCode = Glide.Imaging.DecodeWorkerHost.Run(workerPipe, workerParent, new Glide.Imaging.NativeDecodeWorkerEngines());
+            return true;
+        }
+
         // Settings > Windows & developer > Reset Glide: Glide closes itself and starts this mode, which waits for the
         // old process to exit, wipes the chosen data (nothing can rewrite it meanwhile) and starts Glide again.
         if (ResetHelperArguments.TryParse(args, out var resetArguments) && resetArguments is not null)

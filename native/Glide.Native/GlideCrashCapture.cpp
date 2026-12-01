@@ -28,6 +28,12 @@
 //
 // The crashing thread only formats into a fixed buffer on its stack, classifies addresses with VirtualQuery (a system call, no lock)
 // and appends to crash.log through NtCreateFile with a path converted at install time (no heap allocation, no loader lock).
+//
+// 5.2.7 (issue #7: the reporter cannot share the dumps): every entry the crashing thread writes ends with a "stack=" line: the
+// faulting thread's frames unwound from the exception's CONTEXT, a short scan of the stack for code addresses, and the identity
+// (PE timestamp and size) of every module named, so the offsets map to the archived PDBs of that exact build (symbols\<version>).
+// It is built in a static buffer under a busy flag, names modules with VirtualQuery + the mapped file name (system calls, no loader
+// lock, no allocation) and reads only the thread's own stack between its TEB limits.
 #include "GlideGuard.h"
 #include <windows.h>
 #include <winternl.h>
@@ -35,6 +41,7 @@
 #include <werapi.h>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 #include <cwchar>
 
 namespace
@@ -46,9 +53,12 @@ using SetThreadDescriptionFn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
 using NtQueryInformationThreadFn = LONG(NTAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
 using NtCreateFileFn = LONG(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
 using WerSetFlagsFn = HRESULT(WINAPI*)(DWORD);
+using GetMappedFileNameFn = DWORD(WINAPI*)(HANDLE, LPVOID, LPWSTR, DWORD);
 constexpr int kThreadQuerySetWin32StartAddress = 9;
 constexpr DWORD kStackBufferOverrun = 0xC0000409;
 constexpr DWORD kReportWaitMs = 20000;
+constexpr DWORD kStatusNotImplemented = 0xC0000002; // 5.2.7 (review): raised on a pool thread 17 s before the reporter's fatal 0xD fault
+constexpr LONG kMaxNotImplementedLines = 3;
 
 wchar_t g_folder[MAX_PATH] = {};      // %LOCALAPPDATA%\Glide
 wchar_t g_dumpFolder[MAX_PATH] = {};  // %LOCALAPPDATA%\Glide\crash-dumps
@@ -62,14 +72,24 @@ MiniDumpWriteDumpFn g_writeDump = nullptr;
 GetThreadDescriptionFn g_getDescription = nullptr;
 NtQueryInformationThreadFn g_queryThread = nullptr;
 NtCreateFileFn g_ntCreateFile = nullptr;
+GetMappedFileNameFn g_mappedFileName = nullptr; // 5.2.7: K32GetMappedFileNameW (NtQueryVirtualMemory: no loader lock)
 HMODULE g_exe = nullptr;
 HMODULE g_self = nullptr;
 volatile LONG g_installed = 0;
-volatile LONG g_captured = 0;          // the unhandled-exception filter reported (once)
+volatile LONG g_captured = 0;          // reports the unhandled-exception filter wrote (5.2.7: up to kMaxUnhandledReports)
+constexpr LONG kMaxUnhandledReports = 3; // 5.2.7 (review): an earlier exception a component swallowed must not use up the only report
 volatile LONG g_firstChance = 0;       // the vectored handler reported a fault (once)
 volatile LONG g_firstChanceGuarded = 0; // the vectored handler noted a guarded fault (once)
 volatile LONG g_recovered = 0;         // a recovered engine fault was reported (once)
 volatile LONG g_filterReplacedLogged = 0;
+volatile LONG g_notImplementedLines = 0;   // 5.2.7 (review): first-chance lines for 0xC0000002 (bounded)
+DWORD g_reportWaitMs = kReportWaitMs;      // tests shorten it
+volatile LONG g_testReporterDelayMs = 0;   // tests: the reporter starts its job this much later (a slow reporter)
+// 5.2.7 (review): who wrote an entry, path-free: " pid=<id> started=<process start, UTC> role=ui|helper" (built at install, and again by
+// GlideSetCrashRole; read while crashing, never allocated then).
+char g_identity[96] = {};
+char g_started[24] = "?";
+int g_role = 0;                            // 0 = the UI process, 1 = the decode helper
 volatile DWORD g_firstChanceThread = 0;
 void* volatile g_firstChanceAddress = nullptr;
 PVOID g_vectoredHandler = nullptr;
@@ -100,11 +120,15 @@ struct TextBuffer
     }
     void AddHex(std::uint64_t value, int minDigits = 1)
     {
+        Add("0x");
+        AddHexDigits(value, minDigits);
+    }
+    void AddHexDigits(std::uint64_t value, int minDigits = 1)
+    {
         char digits[17];
         int n = 0;
         do { digits[n++] = "0123456789ABCDEF"[value & 0xF]; value >>= 4; } while (value != 0 && n < 16);
         while (n < minDigits && n < 16) digits[n++] = '0';
-        Add("0x");
         while (n > 0 && length < Size - 1) data[length++] = digits[--n];
         data[length] = 0;
     }
@@ -214,6 +238,21 @@ void AddPdfState(TextBuffer<Size>& text)
     else text.Add("no");
     text.Add(" pdf_queued=");
     text.AddDecimal(static_cast<std::uint64_t>(state.queued < 0 ? 0 : state.queued));
+    // 5.2.7 (review): WARP devices per route, and the apartments (0 STA, 1 MTA, 2 NA, 3 main STA, -1 unknown).
+    text.Add(" pdf_devices=shared:");
+    text.AddDecimal(static_cast<std::uint64_t>(state.sharedDevices < 0 ? 0 : state.sharedDevices));
+    text.Add(",perrender:");
+    text.AddDecimal(static_cast<std::uint64_t>(state.perRenderDevices < 0 ? 0 : state.perRenderDevices));
+    text.Add(",fallback:");
+    text.AddDecimal(static_cast<std::uint64_t>(state.fallbackDevices < 0 ? 0 : state.fallbackDevices));
+    text.Add(",stream:");
+    text.AddDecimal(static_cast<std::uint64_t>(state.streamRenders < 0 ? 0 : state.streamRenders));
+    text.Add(" pdf_apartment=engine:");
+    if (state.engineApartment < 0) text.Add("?"); else text.AddDecimal(static_cast<std::uint64_t>(state.engineApartment));
+    text.Add(",render:");
+    if (state.renderApartment < 0) text.Add("?"); else text.AddDecimal(static_cast<std::uint64_t>(state.renderApartment));
+    text.Add(",refused:");
+    text.AddDecimal(static_cast<std::uint64_t>(state.apartmentRefused < 0 ? 0 : state.apartmentRefused));
 }
 
 template <int Size>
@@ -261,14 +300,282 @@ void AppendRaw(const char* data, int length)
     CloseHandle(file);
 }
 
-// The line the faulting thread writes itself: fixed buffer, no module lookups, no allocation.
-void WriteShortLine(const char* kind, const EXCEPTION_RECORD* record, DWORD threadId, int guardDepth, const GlideFault* fault)
+// ---- the faulting thread's call stack (5.2.7, issue #7) -----------------------------------------------------------------------
+// One line under every entry the crashing thread writes:
+//   stack=0xD,Glide.Native.dll+0x1A2B,kernel32.dll+0x17374 scan=Glide.exe+0x51C3D0,... modules=Glide.Native.dll@6B0C90DA:5A000,...
+// - stack: frames unwound from the exception's CONTEXT (RtlLookupFunctionEntry + RtlVirtualUnwind on a copy). An instruction pointer
+//   with no unwind info (a leaf, or a call through a garbage pointer such as 0xD) takes its return address from [Rsp].
+// - scan: values in the first 4 KB above Rsp that point into executable pages of loaded modules (helps when the unwind breaks).
+// - modules: once per module named in the line, its PE timestamp and SizeOfImage (hex), which identify the exact build, so the
+//   offsets map to the PDBs archived for it (symbols\<version>\modules.txt).
+// PRIVACY: the line must stay free of user file names, so people can paste it publicly. It holds only module FILE names (never a
+// directory) of executable images, offsets and raw addresses; no other memory contents. A file mapped only as data or as an image
+// resource (a thumbnail of someone's .exe) is not executable and is never named.
+constexpr int kMaxFrames = 32;
+constexpr int kMaxScan = 16;
+constexpr std::uint64_t kScanBytes = 4096;
+constexpr int kMaxModules = 24;
+
+struct StackModule
 {
-    ShortText text;
+    std::uint64_t base;
+    DWORD timestamp;
+    DWORD size;
+    bool used; // named in the line: listed under modules=
+    char name[64];
+};
+
+struct StackCapture
+{
+    CONTEXT context; // the unwind's working copy (CONTEXT is 16-byte aligned, so is this struct)
+    std::uint64_t stackLow;
+    std::uint64_t stackHigh;
+    std::uint64_t frames[kMaxFrames];
+    int frameCount;
+    std::uint64_t scan[kMaxScan];
+    int scanCount;
+    StackModule modules[kMaxModules];
+    int moduleCount;
+    wchar_t mappedName[MAX_PATH + 64];
+    TextBuffer<3072> line; // the whole crash.log entry (short line + stack line), so it is appended in one write
+};
+
+// Static, not on the crashing thread's stack (it may be nearly exhausted); one user at a time (g_stackBusy).
+StackCapture g_stack;
+volatile LONG g_stackBusy = 0;
+
+bool ReadImageIdentity(std::uint64_t base, DWORD* timestamp, DWORD* size)
+{
+    __try
+    {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 4096) return false;
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + static_cast<std::uint64_t>(dos->e_lfanew));
+        if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+        *timestamp = nt->FileHeader.TimeDateStamp;
+        *size = nt->OptionalHeader.SizeOfImage; // same offset in PE32 and PE32+
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+// The module (index in c.modules) whose EXECUTABLE image pages hold `address`, or -1 (not code of a loaded image).
+int CodeModuleOf(StackCapture& c, std::uint64_t address)
+{
+    if (address < 0x10000) return -1;
+    MEMORY_BASIC_INFORMATION memory{};
+    if (VirtualQuery(reinterpret_cast<const void*>(address), &memory, sizeof(memory)) == 0 || memory.State != MEM_COMMIT ||
+        memory.Type != MEM_IMAGE)
+        return -1;
+    const DWORD protect = memory.Protect & 0xFF;
+    if (protect != PAGE_EXECUTE && protect != PAGE_EXECUTE_READ && protect != PAGE_EXECUTE_READWRITE && protect != PAGE_EXECUTE_WRITECOPY)
+        return -1;
+    const auto base = reinterpret_cast<std::uint64_t>(memory.AllocationBase);
+    for (int i = 0; i < c.moduleCount; ++i)
+        if (c.modules[i].base == base) return i;
+    if (c.moduleCount >= kMaxModules) return -1;
+    StackModule& module = c.modules[c.moduleCount];
+    module.base = base;
+    module.used = false;
+    if (!ReadImageIdentity(base, &module.timestamp, &module.size)) module.timestamp = module.size = 0;
+    // The file name only (never the directory): NtQueryVirtualMemory under the hood, no loader lock, no allocation.
+    module.name[0] = '?';
+    module.name[1] = 0;
+    const DWORD chars = g_mappedFileName ? g_mappedFileName(GetCurrentProcess(), memory.AllocationBase, c.mappedName,
+                                                            static_cast<DWORD>(sizeof(c.mappedName) / sizeof(c.mappedName[0])))
+                                         : 0;
+    if (chars > 0 && chars < sizeof(c.mappedName) / sizeof(c.mappedName[0]))
+    {
+        c.mappedName[chars] = 0;
+        const wchar_t* name = BaseName(c.mappedName);
+        int n = 0;
+        // Plain ASCII, no separators: the line stays parseable (and a module name can never smuggle in a path).
+        for (; name[n] && n < static_cast<int>(sizeof(module.name)) - 1; ++n)
+        {
+            const wchar_t ch = name[n];
+            const bool plain = (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') || (ch >= L'0' && ch <= L'9') || ch == L'.' ||
+                               ch == L'_' || ch == L'-';
+            module.name[n] = plain ? static_cast<char>(ch) : '_';
+        }
+        module.name[n > 0 ? n : 1] = 0;
+    }
+    return c.moduleCount++;
+}
+
+// The faulting thread's frames, unwound from a copy of `faulting`. Reads only between the thread's stack limits (from its TEB).
+void CaptureFrames(StackCapture& c, const CONTEXT* faulting)
+{
+    c.frameCount = 0;
+#if defined(_M_X64)
+    __try
+    {
+        c.context = *faulting;
+        for (;;)
+        {
+            const std::uint64_t pc = c.context.Rip;
+            const std::uint64_t sp = c.context.Rsp;
+            if (pc == 0 || c.frameCount >= kMaxFrames) break;
+            c.frames[c.frameCount++] = pc;
+            if (sp < c.stackLow || sp >= c.stackHigh) break;
+            DWORD64 imageBase = 0;
+            const PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(pc, &imageBase, nullptr);
+            if (function)
+            {
+                PVOID handlerData = nullptr;
+                DWORD64 establisher = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, pc, function, &c.context, &handlerData, &establisher, nullptr);
+            }
+            else
+            {
+                // No unwind info: a leaf function, or execution in no module (a call through a bad pointer). Treated as a leaf: the
+                // return address is at [Rsp].
+                if ((sp & 7) != 0 || sp + 8 > c.stackHigh) break;
+                c.context.Rip = *reinterpret_cast<const DWORD64*>(sp);
+                c.context.Rsp = sp + 8;
+            }
+            // Each caller's frame is above its callee's; anything else is a damaged stack.
+            if (c.context.Rsp <= sp || c.context.Rsp > c.stackHigh) break;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+#else
+    (void)faulting;
+#endif
+}
+
+// Code addresses in the first kScanBytes above the faulting Rsp (not already a frame), executable image pages only.
+void ScanStack(StackCapture& c, std::uint64_t rsp)
+{
+    c.scanCount = 0;
+    if (rsp < c.stackLow || rsp >= c.stackHigh) return;
+    const std::uint64_t end = rsp + kScanBytes < c.stackHigh ? rsp + kScanBytes : c.stackHigh;
+    __try
+    {
+        for (std::uint64_t at = rsp & ~std::uint64_t{ 7 }; at + 8 <= end && c.scanCount < kMaxScan; at += 8)
+        {
+            const std::uint64_t value = *reinterpret_cast<const std::uint64_t*>(at);
+            if (value < 0x10000) continue;
+            bool seen = false;
+            for (int i = 0; i < c.frameCount && !seen; ++i) seen = c.frames[i] == value;
+            for (int i = 0; i < c.scanCount && !seen; ++i) seen = c.scan[i] == value;
+            if (seen || CodeModuleOf(c, value) < 0) continue;
+            c.scan[c.scanCount++] = value;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+}
+
+template <int Size>
+void AddCodeAddress(TextBuffer<Size>& text, StackCapture& c, std::uint64_t address)
+{
+    const int index = CodeModuleOf(c, address);
+    if (index < 0)
+    {
+        text.AddHex(address); // in no module (or not code of one): the raw address
+        return;
+    }
+    StackModule& module = c.modules[index];
+    module.used = true;
+    text.Add(module.name);
+    text.Add("+");
+    text.AddHex(address - module.base);
+}
+
+// Appends "stack=... scan=... modules=...\r\n" (at most ~2000 characters) for the current thread's fault in `context`.
+template <int Size>
+void AddStackLine(TextBuffer<Size>& text, StackCapture& c, const CONTEXT* context)
+{
+    c.frameCount = c.scanCount = c.moduleCount = 0;
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    c.stackLow = reinterpret_cast<std::uint64_t>(tib->StackLimit);
+    c.stackHigh = reinterpret_cast<std::uint64_t>(tib->StackBase);
+    if (context)
+    {
+        CaptureFrames(c, context);
+#if defined(_M_X64)
+        ScanStack(c, context->Rsp);
+#endif
+    }
+    const int start = text.length;
+    text.Add("stack=");
+    for (int i = 0; i < c.frameCount; ++i)
+    {
+        if (text.length - start > 1100) { text.Add(",..."); break; }
+        if (i > 0) text.Add(",");
+        AddCodeAddress(text, c, c.frames[i]);
+    }
+    if (c.frameCount == 0) text.Add("none");
+    text.Add(" scan=");
+    for (int i = 0; i < c.scanCount; ++i)
+    {
+        if (text.length - start > 1550) { text.Add(",..."); break; }
+        if (i > 0) text.Add(",");
+        AddCodeAddress(text, c, c.scan[i]);
+    }
+    if (c.scanCount == 0) text.Add("none");
+    text.Add(" modules=");
+    bool first = true;
+    for (int i = 0; i < c.moduleCount; ++i)
+    {
+        const StackModule& module = c.modules[i];
+        if (!module.used) continue;
+        if (text.length - start > 1900) { text.Add(",..."); break; }
+        if (!first) text.Add(",");
+        first = false;
+        text.Add(module.name);
+        text.Add("@");
+        text.AddHexDigits(module.timestamp, 8);
+        text.Add(":");
+        text.AddHexDigits(module.size);
+    }
+    if (first) text.Add("none");
+    text.Add("\r\n");
+}
+
+// 5.2.7 (review): what the faulting thread was doing for Glide (stage / route / elapsed), and how many threads are in each stage now.
+template <int Size>
+void AddActivity(TextBuffer<Size>& text, DWORD threadId)
+{
+    GlideActivity activity{};
+    text.Add(" activity=");
+    if (GlideActivityOf(threadId, &activity))
+    {
+        text.Add(GlideStageName(activity.stage)); // ':' not '/': crash.log never holds a path separator
+        text.Add(":");
+        text.Add(GlideRouteName(activity.route));
+        text.Add(":");
+        text.AddDecimal(GlideElapsedMs(activity.since, GlideTickNow()));
+        text.Add("ms");
+    }
+    else text.Add("none");
+    text.Add(" busy=load:");
+    text.AddDecimal(static_cast<std::uint64_t>(GlideActivityBusy(GlideStageLoad)));
+    text.Add(",render:");
+    text.AddDecimal(static_cast<std::uint64_t>(GlideActivityBusy(GlideStageRender)));
+    text.Add(",shell:");
+    text.AddDecimal(static_cast<std::uint64_t>(GlideActivityBusy(GlideStageShell)));
+    text.Add(",decode:");
+    text.AddDecimal(static_cast<std::uint64_t>(GlideActivityBusy(GlideStageDecode)));
+}
+
+// The first line of an entry (kind, code, address, region or module, access, thread, PDF engine state), ending in "\r\n".
+template <int Size>
+void AddShortLine(TextBuffer<Size>& text, const char* kind, const EXCEPTION_RECORD* record, DWORD threadId, int guardDepth,
+                  const GlideFault* fault)
+{
     AddTimestamp(text);
     text.Add(" ");
     text.Add(kind);
     if (g_version[0]) { text.Add(" v"); text.Add(g_version); }
+    text.Add(g_identity);
+    AddActivity(text, threadId);
     text.Add("\r\ncode=");
     text.AddHex(record ? record->ExceptionCode : 0, 8);
     const void* address = record ? record->ExceptionAddress : nullptr;
@@ -293,7 +600,30 @@ void WriteShortLine(const char* kind, const EXCEPTION_RECORD* record, DWORD thre
     text.Add(" guarded=");
     text.Add(guardDepth > 0 ? "yes" : "no");
     AddPdfState(text);
-    text.Add("\r\n\r\n");
+    text.Add("\r\n");
+}
+
+// The entry the faulting thread writes itself: the short line plus the stack line (5.2.7), formatted in a static buffer, no loader
+// lock, no allocation, appended in one write. If the buffer is in use (a fault on another thread at the same moment), the short
+// line alone, from a buffer on this stack.
+void WriteShortLine(const char* kind, const EXCEPTION_RECORD* record, DWORD threadId, int guardDepth, const GlideFault* fault,
+                    const CONTEXT* context)
+{
+    if (InterlockedCompareExchange(&g_stackBusy, 1, 0) == 0)
+    {
+        auto& text = g_stack.line;
+        text.length = 0;
+        text.data[0] = 0;
+        AddShortLine(text, kind, record, threadId, guardDepth, fault);
+        AddStackLine(text, g_stack, context);
+        text.Add("\r\n");
+        AppendRaw(text.data, text.length);
+        InterlockedExchange(&g_stackBusy, 0);
+        return;
+    }
+    ShortText text;
+    AddShortLine(text, kind, record, threadId, guardDepth, fault);
+    text.Add("stack=busy\r\n\r\n");
     AppendRaw(text.data, text.length);
 }
 
@@ -386,6 +716,14 @@ struct ReportJob
     bool dump;
 };
 
+// 5.2.7 (review): the reporter works on its OWN copy of the exception record and context (static storage, no allocation), never on the
+// faulting thread's: once the bounded wait below gives up, that thread goes on (and its stack, holding the originals, is reused or
+// gone) while a slow reporter may still be reading. One job per process at a time; after a timeout the reporter stays "busy" for good,
+// so these copies are never overwritten under it.
+EXCEPTION_RECORD g_jobRecord{};
+alignas(16) CONTEXT g_jobContext{};
+EXCEPTION_POINTERS g_jobPointers{};
+
 HANDLE g_reportRequest = nullptr; // auto-reset: a job is ready
 HANDLE g_reportDone = nullptr;    // auto-reset: the job is written
 HANDLE g_reporterThread = nullptr;
@@ -400,6 +738,8 @@ void RunJob(const ReportJob& job)
     text.Add(" native_crash_details kind=");
     text.Add(job.kind);
     if (g_version[0]) { text.Add(" v"); text.Add(g_version); }
+    text.Add(g_identity);
+    AddActivity(text, job.threadId);
     text.Add("\r\ncode=");
     text.AddHex(record ? record->ExceptionCode : 0, 8);
     const std::uint64_t address = record ? reinterpret_cast<std::uint64_t>(record->ExceptionAddress) : 0;
@@ -426,6 +766,7 @@ DWORD WINAPI ReporterThread(LPVOID)
     for (;;)
     {
         if (WaitForSingleObject(g_reportRequest, INFINITE) != WAIT_OBJECT_0) return 0;
+        if (const LONG delay = g_testReporterDelayMs) Sleep(static_cast<DWORD>(delay));
         __try
         {
             RunJob(g_job);
@@ -444,9 +785,22 @@ bool RequestReport(const ReportJob& job)
     if (!g_reporterThread || !g_reportRequest || !g_reportDone) return false;
     if (InterlockedCompareExchange(&g_reporterBusy, 1, 0) != 0) return false;
     g_job = job;
+    if (job.pointers)
+    {
+        g_jobRecord = job.pointers->ExceptionRecord ? *job.pointers->ExceptionRecord : EXCEPTION_RECORD{};
+        g_jobRecord.ExceptionRecord = nullptr; // a chained record lives in the faulting thread's memory: not followed
+        if (job.pointers->ContextRecord)
+        {
+            memcpy(&g_jobContext, job.pointers->ContextRecord, sizeof(CONTEXT));
+            g_jobContext.ContextFlags &= ~0x40UL; // CONTEXT_XSTATE's own bit: the extended state is not in the copy
+        }
+        g_jobPointers.ExceptionRecord = job.pointers->ExceptionRecord ? &g_jobRecord : nullptr;
+        g_jobPointers.ContextRecord = job.pointers->ContextRecord ? &g_jobContext : nullptr;
+        g_job.pointers = &g_jobPointers;
+    }
     ResetEvent(g_reportDone);
     SetEvent(g_reportRequest);
-    if (WaitForSingleObject(g_reportDone, kReportWaitMs) != WAIT_OBJECT_0) return false;
+    if (WaitForSingleObject(g_reportDone, g_reportWaitMs) != WAIT_OBJECT_0) return false;
     InterlockedExchange(&g_reporterBusy, 0);
     return true;
 }
@@ -464,16 +818,27 @@ void Report(const ReportJob& job)
 }
 
 // ---- the unhandled-exception filter -------------------------------------------------------------------------------------------
+// 5.2.7 (review): a filter we chain to must still be code in a loaded module (its DLL may have been unloaded since it was installed:
+// calling it would jump into freed memory from inside the crash handler). VirtualQuery only: no lock, no allocation.
+bool CallableFilter(LPTOP_LEVEL_EXCEPTION_FILTER filter)
+{
+    if (!filter) return false;
+    bool executable = false;
+    return RegionOf(reinterpret_cast<const void*>(filter), &executable) == Region::Image && executable;
+}
+
 LONG WINAPI Filter(EXCEPTION_POINTERS* pointers)
 {
     if (t_inFilter) return EXCEPTION_CONTINUE_SEARCH; // a filter we chain to called back into this one
     t_inFilter = true;
-    // Once per process: a second fault while reporting the first (or on another thread meanwhile) only goes on to the previous filter.
-    if (pointers && InterlockedCompareExchange(&g_captured, 1, 0) == 0)
+    // 5.2.7 (review): up to kMaxUnhandledReports per process (5.2.6: one). Windows components call the unhandled-exception filter
+    // themselves for exceptions they then swallow (the reporter's 0xC0000002 raised on a pool thread); with one report that earlier
+    // exception could use it up and the fatal fault got no line. A counter (interlocked), so two threads never share one report.
+    if (pointers && InterlockedIncrement(&g_captured) <= kMaxUnhandledReports)
     {
         const EXCEPTION_RECORD* record = pointers->ExceptionRecord;
         const DWORD threadId = GetCurrentThreadId();
-        WriteShortLine("native_unhandled_exception", record, threadId, g_glideGuardDepth, nullptr);
+        WriteShortLine("native_unhandled_exception", record, threadId, g_glideGuardDepth, nullptr, pointers->ContextRecord);
         // The vectored handler already dumped this very fault: no second dump.
         const bool dumped = g_firstChance != 0 && g_firstChanceThread == threadId && record &&
                             g_firstChanceAddress == record->ExceptionAddress;
@@ -484,8 +849,9 @@ LONG WINAPI Filter(EXCEPTION_POINTERS* pointers)
     // the filter it replaced, i.e. this one, which then returns at once (t_inFilter). Then the filter that was there before Glide's.
     LONG result = EXCEPTION_CONTINUE_SEARCH;
     const LPTOP_LEVEL_EXCEPTION_FILTER replacement = g_replacement;
-    if (replacement && replacement != Filter) result = replacement(pointers);
-    if (result == EXCEPTION_CONTINUE_SEARCH && g_previous && g_previous != Filter && g_previous != replacement) result = g_previous(pointers);
+    if (replacement && replacement != Filter && CallableFilter(replacement)) result = replacement(pointers);
+    if (result == EXCEPTION_CONTINUE_SEARCH && g_previous && g_previous != Filter && g_previous != replacement && CallableFilter(g_previous))
+        result = g_previous(pointers);
     t_inFilter = false;
     return result;
 }
@@ -496,6 +862,19 @@ LONG CALLBACK FirstChance(EXCEPTION_POINTERS* pointers)
     if (!pointers || !pointers->ExceptionRecord || t_inVectored) return EXCEPTION_CONTINUE_SEARCH;
     const EXCEPTION_RECORD* record = pointers->ExceptionRecord;
     const DWORD code = record->ExceptionCode;
+    if (code == kStatusNotImplemented)
+    {
+        // 5.2.7 (review): STATUS_NOT_IMPLEMENTED, also when its raiser handles it: on the reporter's PC one was raised on a pool thread
+        // just before the fatal call to 0xD. A line with the stack (who raised it), at most kMaxNotImplementedLines per process; nothing
+        // is handled, nothing allocated, no lock taken.
+        if (InterlockedIncrement(&g_notImplementedLines) <= kMaxNotImplementedLines)
+        {
+            t_inVectored = true;
+            WriteShortLine("first_chance_not_implemented", record, GetCurrentThreadId(), g_glideGuardDepth, nullptr, pointers->ContextRecord);
+            t_inVectored = false;
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_PRIV_INSTRUCTION &&
         code != kStackBufferOverrun)
         return EXCEPTION_CONTINUE_SEARCH;
@@ -509,11 +888,11 @@ LONG CALLBACK FirstChance(EXCEPTION_POINTERS* pointers)
         {
             // A Glide guard on this thread recovers from it (and reports it itself): a softer note, once.
             if (InterlockedCompareExchange(&g_firstChanceGuarded, 1, 0) == 0)
-                WriteShortLine("first_chance_fault_guarded", record, threadId, g_glideGuardDepth, nullptr);
+                WriteShortLine("first_chance_fault_guarded", record, threadId, g_glideGuardDepth, nullptr, pointers->ContextRecord);
         }
         else if (InterlockedCompareExchange(&g_firstChance, 1, 0) == 0)
         {
-            WriteShortLine("first_chance_fault", record, threadId, g_glideGuardDepth, nullptr);
+            WriteShortLine("first_chance_fault", record, threadId, g_glideGuardDepth, nullptr, pointers->ContextRecord);
             // A dump only for execution in no module / a DEP fault (almost always fatal); anything else gets the line only, so a fault
             // its owner handles never waits for a dump.
             if (!inImage || execute)
@@ -527,6 +906,34 @@ LONG CALLBACK FirstChance(EXCEPTION_POINTERS* pointers)
     }
     t_inVectored = false;
     return EXCEPTION_CONTINUE_SEARCH; // never handles anything
+}
+
+// 5.2.7 (review): " pid=<id> started=<process start, UTC> role=ui|helper" for every entry. No path, no user name.
+void BuildIdentity()
+{
+    FILETIME creation{}, exited{}, kernel{}, user{};
+    SYSTEMTIME start{};
+    if (GetProcessTimes(GetCurrentProcess(), &creation, &exited, &kernel, &user) && FileTimeToSystemTime(&creation, &start))
+        sprintf_s(g_started, "%04u-%02u-%02uT%02u:%02u:%02uZ", start.wYear, start.wMonth, start.wDay, start.wHour, start.wMinute, start.wSecond);
+    sprintf_s(g_identity, " pid=%lu started=%s role=%s", GetCurrentProcessId(), g_started, g_role == 1 ? "helper" : "ui");
+}
+
+// Tests (kind 6): raises STATUS_NOT_IMPLEMENTED and handles it, as a Windows component would.
+int RaiseHandledNotImplemented()
+{
+    __try { RaiseException(kStatusNotImplemented, 0, 0, nullptr); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 1; }
+    return 0;
+}
+
+// Tests (kind 7): a fault on a thread that said what it does for Glide.
+DWORD WINAPI FaultingRenderThread(LPVOID)
+{
+    GlideActivitySet(GlideStageRender, GlideRouteShared);
+    Sleep(30);
+    volatile int* nowhere = nullptr;
+    *nowhere = 1;
+    return 0;
 }
 
 // The NT form of a DOS path for NtCreateFile: C:\x -> \??\C:\x, \\server\share\x -> \??\UNC\server\share\x.
@@ -551,7 +958,23 @@ void GlideReportRecoveredFault(const char* kind, EXCEPTION_POINTERS* pointers)
     // names the kind of memory instead).
     const GlideFault fault = GlideGuardTakeThreadFault();
     GlideGuardPutThreadFault(fault);
-    WriteShortLine(kind, pointers->ExceptionRecord, GetCurrentThreadId(), g_glideGuardDepth, &fault);
+    WriteShortLine(kind, pointers->ExceptionRecord, GetCurrentThreadId(), g_glideGuardDepth, &fault, pointers->ContextRecord);
+}
+
+const char* GlideCrashIdentityText() { return g_identity; }
+
+// 5.2.7 (review): role 1 = the decode helper. Its entries go to the same crash.log as the UI process's (one file for the reporter),
+// marked role=helper; its dumps to crash-dumps\helper (so they never prune the UI process's). Call after GlideInstallCrashCapture.
+extern "C" __declspec(dllexport) int __cdecl GlideSetCrashRole(int role)
+{
+    g_role = role == 1 ? 1 : 0;
+    if (g_role == 1 && g_folder[0])
+    {
+        if (swprintf_s(g_dumpFolder, L"%s\\crash-dumps\\helper", g_folder) < 0) g_dumpFolder[0] = 0;
+        if (g_dumpFolder[0]) CreateDirectoryW(g_dumpFolder, nullptr);
+    }
+    BuildIdentity();
+    return g_role;
 }
 
 // Installs the capture (once). `folder` is %LOCALAPPDATA%\Glide; `version` goes into the crash.log lines. Returns 1 when installed.
@@ -576,9 +999,11 @@ extern "C" __declspec(dllexport) int __cdecl GlideInstallCrashCapture(const wcha
         g_queryThread = reinterpret_cast<NtQueryInformationThreadFn>(GetProcAddress(ntdll, "NtQueryInformationThread"));
         g_ntCreateFile = reinterpret_cast<NtCreateFileFn>(GetProcAddress(ntdll, "NtCreateFile"));
     }
+    if (kernel) g_mappedFileName = reinterpret_cast<GetMappedFileNameFn>(GetProcAddress(kernel, "K32GetMappedFileNameW"));
     g_exe = GetModuleHandleW(nullptr);
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        reinterpret_cast<LPCWSTR>(&GlideInstallCrashCapture), &g_self);
+    BuildIdentity();
     // 5.2.6: the reporter waits from now on; it is never created while crashing.
     g_reportRequest = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_reportDone = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -612,6 +1037,7 @@ extern "C" __declspec(dllexport) int __cdecl GlideReassertCrashCapture()
         AddTimestamp(text);
         text.Add(" unhandled_filter_replaced");
         if (g_version[0]) { text.Add(" v"); text.Add(g_version); }
+        text.Add(g_identity);
         text.Add("\r\nGlide's crash capture had been replaced by a filter in ");
         DescribeAddress(text, reinterpret_cast<std::uint64_t>(current));
         text.Add("; it was put back on top and chains to it.\r\n\r\n");
@@ -673,6 +1099,43 @@ extern "C" __declspec(dllexport) int __cdecl GlideCrashCaptureSelfTestFault(int 
         if (thread) WaitForSingleObject(thread, INFINITE);
         break;
     }
+    case 5:
+    {
+        // 5.2.7 (review): a slow reporter. The faulting thread gives up waiting after 100 ms and destroys its exception record and
+        // context; the reporter, still busy for 600 ms, must write the details from its own copy (the right code), never the originals.
+        InterlockedExchange(&g_testExitAfterReport, 0);
+        g_reportWaitMs = 100;
+        InterlockedExchange(&g_testReporterDelayMs, 600);
+        EXCEPTION_RECORD record{};
+        record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        record.ExceptionAddress = reinterpret_cast<void*>(&GlideCrashCaptureSelfTestFault);
+        CONTEXT context{};
+        RtlCaptureContext(&context);
+        EXCEPTION_POINTERS fault{ &record, &context };
+        Filter(&fault);
+        record.ExceptionCode = 0x11111111;
+        record.ExceptionAddress = nullptr;
+        SecureZeroMemory(&context, sizeof(context));
+        Sleep(2500);
+        TerminateProcess(GetCurrentProcess(), 0x7E57);
+        break;
+    }
+    case 6:
+    {
+        // 5.2.7 (review): four handled STATUS_NOT_IMPLEMENTED exceptions: three first-chance lines, and the process lives on.
+        InterlockedExchange(&g_testExitAfterReport, 0);
+        for (int i = 0; i < 4; ++i) RaiseHandledNotImplemented();
+        TerminateProcess(GetCurrentProcess(), 0x7E57);
+        break;
+    }
+    case 7:
+    {
+        // 5.2.7 (review): the decode helper's role and a thread's activity on the crash line.
+        GlideSetCrashRole(1);
+        const HANDLE thread = CreateThread(nullptr, 0, FaultingRenderThread, nullptr, 0, nullptr);
+        if (thread) WaitForSingleObject(thread, INFINITE);
+        break;
+    }
     case 2:
     {
         void* page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
@@ -687,6 +1150,30 @@ extern "C" __declspec(dllexport) int __cdecl GlideCrashCaptureSelfTestFault(int 
         if (!page) break;
         page[0] = 0xC3; // ret: harmless if it ever ran, but the page is not executable
         CallInto(page);
+        break;
+    }
+    case 4:
+    {
+        // 5.2.7 (review): four unhandled exceptions reach the filter in one process (the first one a 0xC0000002 a component would
+        // swallow); the first three are reported. The filter chained to first is a function whose module is gone (freed memory): calling
+        // it would crash inside the handler, so it must be skipped. The process lives on through all four, then ends itself.
+        InterlockedExchange(&g_testExitAfterReport, 0);
+        void* gone = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (gone) VirtualFree(gone, 0, MEM_RELEASE);
+        g_replacement = reinterpret_cast<LPTOP_LEVEL_EXCEPTION_FILTER>(gone);
+        g_previous = nullptr;
+        const DWORD codes[] = { 0xC0000002, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_ACCESS_VIOLATION };
+        for (const DWORD code : codes)
+        {
+            EXCEPTION_RECORD record{};
+            record.ExceptionCode = code;
+            record.ExceptionAddress = reinterpret_cast<void*>(&GlideCrashCaptureSelfTestFault);
+            CONTEXT context{};
+            RtlCaptureContext(&context);
+            EXCEPTION_POINTERS fault{ &record, &context };
+            Filter(&fault);
+        }
+        TerminateProcess(GetCurrentProcess(), 0x7E57);
         break;
     }
     default:

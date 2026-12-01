@@ -217,7 +217,11 @@ public sealed class NativeEngineLimitsTests : IDisposable
     public void Pdfs_are_not_looked_up_in_the_windows_thumbnail_cache()
     {
         Assert.False(ThumbnailPipeline.WantsWindowsCache(@"C:\docs\a.pdf", ThumbnailIoPlan.None));
-        Assert.True(ThumbnailPipeline.WantsWindowsCache(@"C:\pictures\a.psd", ThumbnailIoPlan.None));
+        // 5.2.7 (issue #7): the Windows cache is asked only through the separate decode process; this test process has none (no
+        // launcher), so even a PSD is not probed in Glide's process any more (DecodeWorkerTests and CrashIssue7Round527Tests cover the
+        // decode-process route).
+        Assert.False(ThumbnailPipeline.WantsWindowsCache(@"C:\pictures\a.psd", ThumbnailIoPlan.None));
+        Assert.Equal(DecodeRoute.Worker, DecodeIsolation.Decide(DecodeEngine.Shell, DecodeIsolationMode.Automatic, false, DecodeWorkerHealth.Running));
         Assert.False(ThumbnailPipeline.WantsWindowsCache(@"C:\pictures\a.jpg", ThumbnailIoPlan.Bytes)); // 5.2.0: Glide's own decode is faster
         Assert.False(ThumbnailPipeline.WantsWindowsCache(@"C:\pictures\a.unknownext", ThumbnailIoPlan.None));
     }

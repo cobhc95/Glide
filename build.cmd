@@ -339,8 +339,7 @@ if not exist ".artifacts\stage\Glide.exe" (
   set "GLIDE_BUILD_RC=1"
   goto :fail
 )
-rem Post-build cleanup: drop any symbol files from the publish output.
-del /q ".artifacts\stage\*.pdb" >nul 2>nul
+rem 5.2.7: Glide.pdb (NativeAOT) stays in the stage until tools\archive-symbols.ps1 moves it to symbols\VERSION\ below.
 
 rem Licence files ship in .artifacts\stage\ so the installer (built from .artifacts\stage\) carries them.
 copy /y "LICENSE" ".artifacts\stage\LICENSE" >nul
@@ -412,6 +411,24 @@ if exist "native\Glide.ShellThumbnail\build\Release\Glide.ShellThumbnail.dll" (
   echo WARNING: Glide.ShellThumbnail.dll was not built; Explorer thumbnails will be unavailable.
 )
 
+rem 5.2.7 (GitHub issue #7): keep the release symbols, never ship them. Every .pdb is MOVED out of the stage into
+rem symbols\VERSION\BUILD\ (BUILD = the PE timestamps of Glide.exe and Glide.Native.dll, so a rebuild never replaces the PDBs
+rem of a published build; with the native bridge's PDB and modules.txt: each binary's PE timestamp + SizeOfImage, matching
+rem a crash.log "modules=" entry). No binary is kept there. The installer and the portable files are made from the stage.
+set "GLIDE_NATIVE_PDB="
+for %%P in ("!GLIDE_NATIVE_DLL!") do if exist "%%~dpnP.pdb" set "GLIDE_NATIVE_PDB=%%~dpnP.pdb"
+if not defined GLIDE_NATIVE_PDB (
+  echo ERROR: Glide.Native.pdb was not produced next to !GLIDE_NATIVE_DLL! ^(CMake Release must build with /Zi /DEBUG^).
+  set "GLIDE_BUILD_RC=1"
+  goto :fail
+)
+powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File "tools\archive-symbols.ps1" -Stage ".artifacts\stage" -Version "%GLIDE_VERSION%" -NativePdb "!GLIDE_NATIVE_PDB!"
+if errorlevel 1 (
+  echo ERROR: Could not archive the release symbols ^(tools\archive-symbols.ps1^).
+  set "GLIDE_BUILD_RC=1"
+  goto :fail
+)
+
 rem Optional code signing hook: runs only when a real certificate is configured through
 rem GLIDE_SIGN_CERT_THUMBPRINT or GLIDE_SIGN_PFX (see docs\code-signing.md). Without them nothing changes.
 set "GLIDE_SIGNING=0"
@@ -446,6 +463,13 @@ if "%GLIDE_FAST%"=="1" (
   if errorlevel 1 goto :fail
 )
 
+rem No symbol file may reach the installer or the portable files (both are made from .artifacts\stage).
+dir /s /b ".artifacts\stage\*.pdb" >nul 2>nul
+if not errorlevel 1 (
+  echo ERROR: A .pdb is in .artifacts\stage; symbols must never ship ^(tools\archive-symbols.ps1 moves them to symbols\%GLIDE_VERSION%^).
+  set "GLIDE_BUILD_RC=1"
+  goto :fail
+)
 
 if /I "%GLIDE_SKIP_INSTALLER%"=="1" (
   call :progress 94 "Installer package skipped"

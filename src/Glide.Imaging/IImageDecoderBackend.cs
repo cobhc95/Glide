@@ -519,6 +519,11 @@ public static partial class NativeImageDecoder
         if (!ShellThumbnailHandlers.ShellAllowed(path)) return false; // 5.2.6: never a PDF (a third-party handler in Glide's process)
         // Glide's own thumbnail provider would answer: it has no decoder the viewer did not already try (GitHub issue #6).
         if (ShellThumbnailHandlers.IsGlideProvider(path)) return false;
+        switch (ShellRouteFor(path))
+        {
+            case DecodeRoute.Off: return false;
+            case DecodeRoute.Worker: return TryShellInWorker(DecodeWorkerEngine.ShellPreview, path, Math.Max(64, maxLongestSide), 0, out bitmap);
+        }
         Bitmap? taken = null;
         var ok = ShellPreviewGuard.TryRun(path, () =>
             ShellDecodeOverrideForTests is { } fake ? fake(path, maxLongestSide, maxLongestSide)
@@ -531,8 +536,171 @@ public static partial class NativeImageDecoder
     public static bool TryDecodeShellCachedBounded(string path, int maxWidth, int maxHeight, out Bitmap bitmap)
     {
         bitmap = null!;
-        return ShellThumbnailHandlers.ShellAllowed(path) && TryDecodeShellCachedBoundedCore(path, maxWidth, maxHeight, out bitmap);
+        if (!ShellThumbnailHandlers.ShellAllowed(path)) return false;
+        return ShellRouteFor(path) switch
+        {
+            DecodeRoute.Worker => TryShellInWorker(DecodeWorkerEngine.ShellCached, path, maxWidth, maxHeight, out bitmap),
+            DecodeRoute.InProcess => TryDecodeShellCachedBoundedCore(path, maxWidth, maxHeight, out bitmap),
+            _ => false,
+        };
     }
+
+    /// <summary>
+    /// 5.2.7 (GitHub issue #7): where a Windows Shell call for <paramref name="path"/> runs. The Shell (thumbnail cache, thumbnail
+    /// handlers, namespace and property code, cloud-drive hooks) is other programs' code, so by default it runs in the separate decode
+    /// process (<see cref="DecodeIsolation"/>). In Glide's own process it is used only for formats Glide has no decoder of its own for
+    /// (EPS, EMF, CorelDRAW ... in the viewer; <see cref="ShellThumbnailHandlers.GlideDecodesItself"/>): for every other format the
+    /// in-process Shell call is gone (the Explorer tab's Windows-cache shortcut, the viewer's cache-only first view, tab hover previews).
+    /// </summary>
+    public static DecodeRoute ShellRouteFor(string path)
+    {
+        if (ShellDecodeOverrideForTests is not null) return DecodeRoute.InProcess;
+        if (ProcessShutdown.IsShuttingDown || !ShellThumbnailHandlers.ShellAllowed(path)) return DecodeRoute.Off;
+        var route = DecodeIsolation.RouteFor(DecodeEngine.Shell);
+        if (route == DecodeRoute.InProcess && ShellThumbnailHandlers.GlideDecodesItself(path)) return DecodeRoute.Off;
+        return route;
+    }
+
+    /// <summary>5.2.7: a Shell call in the decode process (<paramref name="height"/> 0 = <paramref name="width"/> is the longest side).</summary>
+    private static bool TryShellInWorker(DecodeWorkerEngine engine, string path, int width, int height, out Bitmap bitmap)
+    {
+        bitmap = null!;
+        if (ShellPreviewGuard.IsKnownTimedOut(path) || DecodeCrashGuard.IsSkipped(path) || !File.Exists(path)) return false;
+        // The cache lookup is only a shortcut (the viewer's first view, Explorer tiles, tab previews): it never waits for the decode
+        // process to start; it starts it in the background and the file takes its normal decoder this time.
+        if (engine == DecodeWorkerEngine.ShellCached && DecodeWorkerClient.Shared.Health != DecodeWorkerHealth.Running)
+        {
+            DecodeWorkerClient.Shared.Prewarm();
+            return false;
+        }
+        // 5.2.7 (review): the client takes a slot of its Shell gate (the helper's STA threads) and keeps it until the helper answered;
+        // the time limit counts from when the helper starts the call, not while it waits behind other files.
+        var outcome = DecodeWorkerClient.Shared.Call(engine, path.Replace('/', '\\'), 0, width, height, false, ShellPreviewGuard.Timeout + TimeSpan.FromSeconds(3),
+            ShellPreviewGuard.AmbientToken, out var response, target: BitmapTarget);
+        return TakeWorkerBitmap(outcome, response, out bitmap);
+    }
+
+    /// <summary>5.2.7 (review): a locked bitmap the decode process's pixels are read straight into (one copy fewer); null = no memory.</summary>
+    internal static DecodeWorkerPixelTarget? BitmapTarget(int width, int height)
+    {
+        if (width <= 0 || height <= 0 || width > 65536 || height > 65536 || (long)width * height > DecodeMemoryGuard.MaxTotalPixels) return null;
+        WriteableBitmap bitmap;
+        try { bitmap = new(new PixelSize(width, height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul); }
+        catch (OutOfMemoryException) { return null; }
+        ILockedFramebuffer frame;
+        try { frame = bitmap.Lock(); }
+        catch { bitmap.Dispose(); return null; }
+        if (frame.RowBytes < width * 4) { frame.Dispose(); bitmap.Dispose(); return null; }
+        return new DecodeWorkerPixelTarget
+        {
+            Address = frame.Address,
+            RowBytes = frame.RowBytes,
+            Result = bitmap,
+            Complete = ok => { frame.Dispose(); if (!ok) bitmap.Dispose(); },
+        };
+    }
+
+    /// <summary>The picture of a decode-process answer (straight into a bitmap, or from the pixel array).</summary>
+    internal static bool TakeWorkerBitmap(DecodeWorkerOutcome outcome, DecodeWorkerResponse? response, out Bitmap bitmap)
+    {
+        bitmap = null!;
+        if (outcome != DecodeWorkerOutcome.Answered || response is null) return false;
+        if (response.Status != 1) { (response.Target as IDisposable)?.Dispose(); return false; }
+        if (response.Target is Bitmap direct) { bitmap = direct; return true; }
+        return response.Pixels is { } pixels && TryCreateBitmapFromPixels(pixels, response.PixelWidth, response.PixelHeight, out bitmap);
+    }
+
+    /// <summary>
+    /// 5.2.7: the native thumbnail bridge (<c>GlideDecodeThumbnailW</c>: TIFF, BMP, JPEG XR, WebP, DDS and the other built-in WIC formats)
+    /// in the decode process, for when crash-loop protection or the setting moved Windows' image decoders there. Throws
+    /// <see cref="TimeoutException"/> for "no answer this time, try again later" (the process was restarting).
+    /// </summary>
+    public static bool TryDecodeThumbnailInWorker(string path, int width, out Bitmap? bitmap)
+    {
+        bitmap = null;
+        if (width <= 0 || NeverToWic(path) || DecodeCrashGuard.IsSkipped(path)) return false;
+        var outcome = DecodeWorkerClient.Shared.Call(DecodeWorkerEngine.NativeThumbnail, path, 0, width, 65535, false, TimeSpan.FromSeconds(15),
+            ShellPreviewGuard.AmbientToken, out var response, target: BitmapTarget);
+        if (outcome == DecodeWorkerOutcome.Retry) throw new TimeoutException("The decode process was restarting.");
+        if (!TakeWorkerBitmap(outcome, response, out var created)) return false;
+        bitmap = created;
+        return true;
+    }
+
+    /// <summary>5.2.7: premultiplied BGRA pixels (stride = width * 4, from the decode process) as a bitmap.</summary>
+    internal static unsafe bool TryCreateBitmapFromPixels(byte[] pixels, int width, int height, out Bitmap bitmap)
+    {
+        bitmap = null!;
+        if (width <= 0 || height <= 0 || width > 65536 || height > 65536 || (long)width * height * 4 > pixels.LongLength ||
+            (long)width * height > DecodeMemoryGuard.MaxTotalPixels)
+            return false;
+        WriteableBitmap? candidate;
+        try
+        {
+            candidate = new(new PixelSize(width, height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul);
+        }
+        catch (OutOfMemoryException)
+        {
+            _allocationFailed = true;
+            return false;
+        }
+        try
+        {
+            using (var frame = candidate.Lock())
+            {
+                var rowBytes = width * 4;
+                if (frame.RowBytes < rowBytes) return false;
+                fixed (byte* source = pixels)
+                {
+                    for (var y = 0; y < height; y++)
+                        Buffer.MemoryCopy(source + (long)y * rowBytes, (byte*)frame.Address + (long)y * frame.RowBytes, frame.RowBytes, rowBytes);
+                }
+            }
+            bitmap = candidate;
+            candidate = null;
+            return true;
+        }
+        finally { candidate?.Dispose(); }
+    }
+
+    // ---- 5.2.7: raw native calls for the decode process (no bitmap; the caller frees the buffer with RawGlideFreeBuffer) ----
+
+    internal static int RawShellCached(string path, int maxWidth, int maxHeight, out NativeDecodedImage image)
+    {
+        image = default;
+        if (!OperatingSystem.IsWindows() || !ShellThumbnailHandlers.ShellAllowed(path) || !File.Exists(path)) return 0;
+        return GlideDecodeShellCachedPreviewW(path, (uint)Math.Clamp(maxWidth, 64, 8192), (uint)Math.Clamp(maxHeight, 64, 8192), out image);
+    }
+
+    internal static int RawShellPreview(string path, int maxLongestSide, out NativeDecodedImage image)
+    {
+        image = default;
+        if (!OperatingSystem.IsWindows() || !ShellThumbnailHandlers.ShellAllowed(path) || !File.Exists(path)) return 0;
+        return GlideDecodeShellPreviewW(path, (uint)Math.Clamp(maxLongestSide, 64, 32768), out image);
+    }
+
+    /// <summary>
+    /// 5.2.7 (tests): which WIC decoder the bridge would pick for <paramref name="path"/> under a policy (0 = Windows' built-in decoders,
+    /// 1 = any Microsoft decoder): 1 = built-in, 2 = another Microsoft decoder, 0 = none (no third-party codec is ever chosen).
+    /// </summary>
+    internal static int WicSelectDecoderForTests(string path, int policy, out Guid clsid) => GlideWicSelectDecoderW(path, policy, out clsid);
+
+    [LibraryImport("Glide.Native", EntryPoint = "GlideWicSelectDecoderW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int GlideWicSelectDecoderW(string path, int policy, out Guid clsid);
+
+    /// <summary>
+    /// The native thumbnail bridge without a bitmap. <paramref name="allowStoreCodecs"/> (the decode process only): WIC may also use
+    /// Microsoft's Store codecs after the built-in decoders, as the viewer does; in Glide's own process thumbnails use built-in ones only.
+    /// </summary>
+    internal static int RawThumbnail(string path, int maxWidth, int maxHeight, out NativeDecodedImage image, bool allowStoreCodecs = false)
+    {
+        image = default;
+        if (!OperatingSystem.IsWindows() || NeverToWic(path) || maxWidth <= 0 || maxHeight <= 0) return 0;
+        return GlideDecodeThumbnailPolicyW(path, (uint)maxWidth, (uint)maxHeight, allowStoreCodecs ? 1 : 0, out image);
+    }
+
+    [LibraryImport("Glide.Native", EntryPoint = "GlideDecodeThumbnailPolicyW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int GlideDecodeThumbnailPolicyW(string path, uint maxWidth, uint maxHeight, int wicPolicy, out NativeDecodedImage image);
 
     /// <summary>The cache-only lookup under the same time limit and failure memory as <see cref="TryDecodeShellPreview"/> (viewer first view, tab hover previews).</summary>
     public static bool TryDecodeShellCachedBoundedGuarded(string path, int maxWidth, int maxHeight, out Bitmap bitmap)
@@ -540,6 +708,11 @@ public static partial class NativeImageDecoder
         bitmap = null!;
         if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(path)) return false;
         if (!ShellThumbnailHandlers.ShellAllowed(path)) return false; // 5.2.6: never a PDF
+        switch (ShellRouteFor(path))
+        {
+            case DecodeRoute.Off: return false;
+            case DecodeRoute.Worker: return TryShellInWorker(DecodeWorkerEngine.ShellCached, path, maxWidth, maxHeight, out bitmap);
+        }
         Bitmap? taken = null;
         var ok = ShellPreviewGuard.TryRun(path, () =>
             ShellDecodeOverrideForTests is { } fake ? fake(path, maxWidth, maxHeight)
@@ -585,6 +758,8 @@ public static partial class NativeImageDecoder
         if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(path) || !File.Exists(path) || NeverToWic(path)) return false;
         try
         {
+            using var storeCodec = EnterStoreCodecGate(path, out var noSlot);
+            if (noSlot) return false;
             maxWidth = Math.Clamp(maxWidth, 1, 32768);
             maxHeight = Math.Clamp(maxHeight, 1, 32768);
             var status = GlideDecodeImageBoundedExW(path, checked((uint)maxWidth), checked((uint)maxHeight),
@@ -702,10 +877,41 @@ public static partial class NativeImageDecoder
     /// <summary>Tests: the direct (decode into the bitmap) full-resolution path; false on an older bridge.</summary>
     internal static bool TryDecodeFullDirectForTests(string path, out Bitmap bitmap) => TryDecodeFullInto(path, out bitmap, out _);
 
+    /// <summary>
+    /// 5.2.7 (GitHub issue #7): Windows' built-in WIC formats (WindowsCodecs.dll). Any other format that reaches the WIC bridge in the
+    /// viewer (HEIC / AVIF / JPEG XL / camera raw after Glide's own decoder failed) can only be read by one of Microsoft's codecs from the
+    /// Store, which start threads of their own like Glide's codec plug-ins: those decodes take a slot of the same gate
+    /// (<see cref="NativeCodecProvider.DecodeGate"/>). The bridge never loads a codec of another vendor (GlideWicCreateDecoder).
+    /// </summary>
+    private static readonly HashSet<string> InboxWicSuffixes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".jpg", ".jpeg", ".jpe", ".jfif", ".jif", ".jfi", ".png", ".gif", ".bmp", ".dib", ".rle", ".tif", ".tiff", ".ico", ".cur",
+        ".jxr", ".wdp", ".hdp", ".dds", ".dng", ".webp", // .webp: the bridge reads it with its own libwebp, never WIC
+    };
+
+    internal static bool MayUseStoreCodec(string? path) =>
+        !string.IsNullOrEmpty(path) && !InboxWicSuffixes.Contains(Path.GetExtension(path));
+
+    private static NativeWorkGate.Ticket? EnterStoreCodecGate(string path, out bool noSlot)
+    {
+        noSlot = false;
+        if (!MayUseStoreCodec(path)) return null;
+        var ticket = NativeCodecProvider.DecodeGate.TryEnter(0, NativeCodecProvider.DecodeSlotWait, ShellPreviewGuard.AmbientToken);
+        noSlot = ticket is null;
+        return ticket;
+    }
+
     private static unsafe bool TryDecodeCore(string path, int maxLongestSide, bool shell, out Bitmap bitmap, bool allowDirect = true)
     {
         bitmap = null!;
         if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(path) || !File.Exists(path) || NeverToWic(path)) return false;
+        NativeWorkGate.Ticket? storeCodec = null;
+        if (!shell)
+        {
+            try { storeCodec = EnterStoreCodecGate(path, out var noSlot); if (noSlot) return false; }
+            catch (OperationCanceledException) { return false; }
+        }
+        using var storeCodecSlot = storeCodec;
         // Full-resolution decodes (refinement, quality recovery, full-first frames, full neighbours) go
         // straight into the bitmap: half the peak memory and no full-frame memcpy.
         if (allowDirect && !shell && maxLongestSide <= 0)

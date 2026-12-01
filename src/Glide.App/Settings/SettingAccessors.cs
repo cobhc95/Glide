@@ -267,6 +267,7 @@ internal static class SettingAccessors
         ["appearance.explorerTheme"] = Str(s => s.ExplorerThemeChoice, (s, v) => s.ExplorerThemeChoice = v),
         ["explorer.navPaneWidth"] = Int(s => s.ExplorerNavPaneWidth, (s, v) => s.ExplorerNavPaneWidth = v),
         ["performance.thumbnailLanes"] = Str(s => s.ThumbnailLanes, (s, v) => s.ThumbnailLanes = v),
+        ["performance.separateProcessDecoding"] = Str(s => s.SeparateProcessDecoding, (s, v) => s.SeparateProcessDecoding = v),
         ["performance.thumbnailPrepareFolder"] = Flag(s => s.ThumbnailPrepareFolder, (s, v) => s.ThumbnailPrepareFolder = v),
         ["explorer.thumbnailCache"] = Flag(s => s.ExplorerThumbnailCache, (s, v) => s.ExplorerThumbnailCache = v),
         ["explorer.thumbnailCacheMaxMb"] = Int(s => s.ExplorerThumbnailCacheMaxMb, (s, v) => s.ExplorerThumbnailCacheMaxMb = v),
@@ -364,6 +365,9 @@ internal static class SettingAccessors
                 break;
             case "explorer.folderPreviewStyle":
                 state.ExplorerFolderPreviewStyle = Glide.Core.Settings.FolderPreviewStyles.Normalize(state.ExplorerFolderPreviewStyle);
+                break;
+            case "performance.separateProcessDecoding":
+                state.SeparateProcessDecoding = Glide.Imaging.DecodeIsolation.Normalize(state.SeparateProcessDecoding);
                 break;
             case "explorer.defaultView":
                 state.ExplorerDefaultView = ExplorerDefaultViews.Normalize(state.ExplorerDefaultView);

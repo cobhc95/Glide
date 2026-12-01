@@ -58,7 +58,8 @@ Name: "integrate"; Description: "Integrate with Windows for all supported image 
 Name: "thumbnails"; Description: "Use Glide's thumbnails in File Explorer (recommended)"; GroupDescription: "Windows integration:"
 
 [Files]
-Source: "..\.artifacts\stage\*"; DestDir: "{app}"; Excludes: "\Glide.ShellThumbnail.dll,\codecs\glidecodecs.dll,\codecs\glidemanaged.dll"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 5.2.7: symbols never ship (*.pdb excluded; build.cmd also moves every .pdb to symbols\<version>\ and fails if one is left in the stage).
+Source: "..\.artifacts\stage\*"; DestDir: "{app}"; Excludes: "\Glide.ShellThumbnail.dll,\codecs\glidecodecs.dll,\codecs\glidemanaged.dll,*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; 5.2.5: the files Explorer's thumbnail process may have loaded (see CloseApplications above). Normally Restart Manager has
 ; closed that process and they are replaced at once; if one is still in use, it is replaced when Windows restarts (Setup then
 ; asks for a restart) instead of stopping the install. Uninstall removes a locked copy at the next restart.
