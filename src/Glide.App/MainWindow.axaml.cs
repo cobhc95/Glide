@@ -773,7 +773,11 @@ public partial class MainWindow : Window
             // (home-suppression window, fullscreen X handling). A cancelled standby close leaves a
             // hidden window that still owns the broker, so Explorer opens never get a receiver.
             if (_closeForSpeedBoostStandby) return;
-            if (Environment.TickCount64 < Volatile.Read(ref _suppressCloseUntilTick))
+            // The Overlay X (CloseFromWholeAppOverlay) closes this window at once: none of the caption-close policies below may
+            // cancel it or change the window first (5.2.7: the multi-tab rule closed the hidden current tab and the Overlay
+            // re-placed itself for the next picture; fullscreen's X left Overlay and restored the windowed size and position).
+            var overlayX = _closingFromWholeAppOverlayX;
+            if (!overlayX && Environment.TickCount64 < Volatile.Read(ref _suppressCloseUntilTick))
             {
                 e.Cancel = true;
                 _diagnostics.Write("window", "close_suppressed_after_home", new { remainingMs = Volatile.Read(ref _suppressCloseUntilTick) - Environment.TickCount64 });
@@ -786,7 +790,7 @@ public partial class MainWindow : Window
             // escaped exception terminates the process (the 2026-09-17 startup-crash.log regression).
             // Confirmation is only meaningful for a visible, user-initiated close, so skip it during
             // standby and for any hidden-owner teardown.
-            if (!_closeConfirmed && !_closeConfirmationInProgress && IsVisible && !_closeForSpeedBoostStandby &&
+            if (!overlayX && !_closeConfirmed && !_closeConfirmationInProgress && IsVisible && !_closeForSpeedBoostStandby &&
                 _settings.ConfirmCloseMultipleTabs && _workspace.Tabs.OfType<ImageTabState>().Count() > 1)
             {
                 e.Cancel = true;
@@ -812,7 +816,7 @@ public partial class MainWindow : Window
                 finally { _closeConfirmationInProgress = false; }
                 return;
             }
-            if (WindowState == WindowState.FullScreen && !_forceCloseFromCaptionAction && !_settings.FullscreenXClosesApp)
+            if (!overlayX && WindowState == WindowState.FullScreen && !_forceCloseFromCaptionAction && !_settings.FullscreenXClosesApp)
             {
                 e.Cancel = true;
                 ToggleFullscreen();
@@ -824,7 +828,7 @@ public partial class MainWindow : Window
             // then set e.Cancel; by that point the native close could already have completed, tearing
             // down the MainWindow, broker, decoder and warm process. That made the X button defeat
             // the resident Launch Speed Boost design.
-            var enterSpeedBoostStandby = ShouldEnterSpeedBoostStandby();
+            var enterSpeedBoostStandby = !overlayX && ShouldEnterSpeedBoostStandby();
             if (enterSpeedBoostStandby)
             {
                 e.Cancel = true;
@@ -837,8 +841,12 @@ public partial class MainWindow : Window
                 CancelPendingExplorerSessionSave();
                 CaptureActiveTabRuntimeState();
                 WorkspaceSessionStore.Save(_workspace.Tabs, _workspace.ActiveIndex);
+                // Overlay X: the windowed placement from before Overlay (SaveWindowPlacement reads the Overlay snapshot, never the
+                // Overlay geometry) is saved before the await: the window, or the whole process when it was the last window, can be
+                // gone before the continuation runs.
+                if (overlayX) SaveWindowPlacement();
                 await RecentHistoryStore.FlushAsync();
-                SaveWindowPlacement();
+                if (!overlayX) SaveWindowPlacement();
             }
 
             if (enterSpeedBoostStandby)

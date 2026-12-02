@@ -1,8 +1,10 @@
 ﻿using System.Diagnostics;
+using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Rendering.Composition;
 using Avalonia.Rendering.Composition.Transport;
@@ -11,6 +13,7 @@ using Avalonia.VisualTree;
 using Glide.App.Platform;
 using Glide.App.Services;
 using Glide.Core.Commands;
+using Glide.Core.Settings;
 
 namespace Glide.App;
 
@@ -51,6 +54,15 @@ public partial class MainWindow
             MinWidth = 190
         };
         var qualityIndicator = new CheckBox { Content = "Show slideshow playing indicator", IsChecked = SlideshowOptionsView.ShowQualityIndicator };
+        var countdownTimer = new CheckBox { Content = "Show countdown timer (time remaining)", IsChecked = SlideshowOptionsView.ShowCountdownTimer };
+        var countdownPosition = new ComboBox
+        {
+            ItemsSource = SlideshowCountdownPositions.All,
+            SelectedItem = SlideshowOptionsView.CountdownPosition,
+            MinWidth = 190,
+            IsEnabled = SlideshowOptionsView.ShowCountdownTimer
+        };
+        countdownTimer.IsCheckedChanged += (_, _) => countdownPosition.IsEnabled = countdownTimer.IsChecked == true;
         var start = new Button { Content = "Start slideshow", MinWidth = 130 };
         var cancel = new Button { Content = "Cancel", MinWidth = 90 };
         var buttons = new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 10, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right };
@@ -82,6 +94,11 @@ public partial class MainWindow
         leftClickRow.Children.Add(leftClick);
         root.Children.Add(leftClickRow);
         root.Children.Add(qualityIndicator);
+        root.Children.Add(countdownTimer);
+        var countdownPositionRow = new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 14 };
+        countdownPositionRow.Children.Add(new TextBlock { Text = "Countdown position", VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center, MinWidth = 170 });
+        countdownPositionRow.Children.Add(countdownPosition);
+        root.Children.Add(countdownPositionRow);
         root.Children.Add(buttons);
         var dialog = new Window
         {
@@ -125,6 +142,8 @@ public partial class MainWindow
             SlideshowLeftClickChoices.FirstOrDefault(c => c.Label == pickedLeft) is { Label: not null } choice)
             _settings.Gestures["slideshow.leftClick"] = choice.Action;
         _settings.SlideshowShowQualityIndicator = qualityIndicator.IsChecked == true;
+        _settings.SlideshowShowCountdownTimer = countdownTimer.IsChecked == true;
+        _settings.SlideshowCountdownPosition = SlideshowCountdownPositions.Normalize(countdownPosition.SelectedItem?.ToString());
         SaveSettingsAndPublish();
         return true;
     }
@@ -182,6 +201,135 @@ public partial class MainWindow
         {
             ToolTip.SetTip(SlideshowStopButton, $"Stop slideshow session ({ShortcutFor(GlideCommand.StopSlideshow)})");
         }
+        UpdateSlideshowCountdownUi();
+    }
+
+    private DispatcherTimer? _slideshowCountdownUiTimer;
+
+    internal static string FormatSlideshowCountdown(TimeSpan remaining, bool paused)
+    {
+        if (remaining < TimeSpan.Zero) remaining = TimeSpan.Zero;
+        string text;
+        if (remaining >= TimeSpan.FromMinutes(1))
+        {
+            var totalSeconds = (int)Math.Ceiling(remaining.TotalSeconds);
+            text = $"{totalSeconds / 60}:{totalSeconds % 60:00}";
+        }
+        else
+        {
+            text = string.Format(CultureInfo.InvariantCulture, "{0:0.0}s", remaining.TotalSeconds);
+        }
+        return paused ? $"{text} (Paused)" : text;
+    }
+
+    internal void UpdateSlideshowCountdownUi()
+    {
+        if (SlideshowCountdownOverlay is null || SlideshowCountdownText is null) return;
+        var slideshow = _slideshow;
+        var active = slideshow?.IsActive == true;
+        var running = slideshow?.IsRunning == true;
+        var show = active && SlideshowOptionsView.ShowCountdownTimer && !_wholeAppOverlayMode;
+
+        SlideshowCountdownOverlay.IsVisible = show;
+        if (!show)
+        {
+            _slideshowCountdownUiTimer?.Stop();
+            return;
+        }
+
+        SlideshowCountdownText.Text = FormatSlideshowCountdown(slideshow!.RemainingTime, paused: !running);
+        UpdateSlideshowCountdownLayout();
+
+        if (running)
+        {
+            if (_slideshowCountdownUiTimer is null)
+            {
+                _slideshowCountdownUiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+                _slideshowCountdownUiTimer.Tick += (_, _) => UpdateSlideshowCountdownUi();
+            }
+            if (!_slideshowCountdownUiTimer.IsEnabled) _slideshowCountdownUiTimer.Start();
+        }
+        else
+        {
+            _slideshowCountdownUiTimer?.Stop();
+        }
+    }
+
+    internal void UpdateSlideshowCountdownLayout()
+    {
+        if (SlideshowCountdownOverlay is null || !SlideshowCountdownOverlay.IsVisible || ImageView is null || MainRoot is null) return;
+        var position = SlideshowOptionsView.CountdownPosition;
+
+        if (position == SlideshowCountdownPositions.BelowTextOverlay && CornerCounterHost is not null && CornerCounterHost.IsVisible)
+        {
+            if (!ReferenceEquals(SlideshowCountdownOverlay.Parent, MainRoot))
+            {
+                (SlideshowCountdownOverlay.Parent as Panel)?.Children.Remove(SlideshowCountdownOverlay);
+                MainRoot.Children.Add(SlideshowCountdownOverlay);
+            }
+            Grid.SetRow(SlideshowCountdownOverlay, 0);
+            Grid.SetRowSpan(SlideshowCountdownOverlay, 2);
+            SlideshowCountdownOverlay.HorizontalAlignment = HorizontalAlignment.Left;
+            SlideshowCountdownOverlay.VerticalAlignment = VerticalAlignment.Top;
+
+            var origin = CornerCounterHost.TranslatePoint(new Point(0, 0), MainRoot);
+            if (origin is { } p)
+            {
+                var overlayW = SlideshowCountdownOverlay.Bounds.Width > 0 ? SlideshowCountdownOverlay.Bounds.Width : SlideshowCountdownOverlay.DesiredSize.Width;
+                var overlayH = SlideshowCountdownOverlay.Bounds.Height > 0 ? SlideshowCountdownOverlay.Bounds.Height : SlideshowCountdownOverlay.DesiredSize.Height;
+                var textW = CornerCounterHost.Bounds.Width;
+                var textH = CornerCounterHost.Bounds.Height;
+
+                var placement = EffectiveTextOverlayPlacement;
+                double x;
+                if (CornerCounterHost.HorizontalAlignment == HorizontalAlignment.Right ||
+                    placement is TextOverlayPlacements.TopRight or TextOverlayPlacements.BottomRight or TextOverlayPlacements.TitleBarRight)
+                {
+                    x = p.X + textW - overlayW;
+                }
+                else if (CornerCounterHost.HorizontalAlignment == HorizontalAlignment.Center ||
+                         placement is TextOverlayPlacements.TopCenter or TextOverlayPlacements.BottomCenter or TextOverlayPlacements.TitleBarCenter)
+                {
+                    x = p.X + (textW - overlayW) / 2.0;
+                }
+                else
+                {
+                    x = p.X;
+                }
+
+                var y = p.Y + textH + 4;
+                if (MainRoot.Bounds.Width > 0)
+                    x = Math.Clamp(x, 4, Math.Max(4, MainRoot.Bounds.Width - overlayW - 4));
+                if (MainRoot.Bounds.Height > 0)
+                    y = Math.Clamp(y, 4, Math.Max(4, MainRoot.Bounds.Height - overlayH - 4));
+
+                var wanted = new Thickness(Math.Round(x), Math.Round(y), 0, 0);
+                if (SlideshowCountdownOverlay.Margin != wanted) SlideshowCountdownOverlay.Margin = wanted;
+            }
+            return;
+        }
+
+        if (!ReferenceEquals(SlideshowCountdownOverlay.Parent, ImageView))
+        {
+            (SlideshowCountdownOverlay.Parent as Panel)?.Children.Remove(SlideshowCountdownOverlay);
+            ImageView.Children.Add(SlideshowCountdownOverlay);
+        }
+        Grid.SetRow(SlideshowCountdownOverlay, 0);
+        Grid.SetRowSpan(SlideshowCountdownOverlay, 1);
+
+        var effective = position == SlideshowCountdownPositions.BelowTextOverlay ? SlideshowCountdownPositions.TopRight : position;
+        SlideshowCountdownOverlay.HorizontalAlignment = effective switch
+        {
+            SlideshowCountdownPositions.TopLeft or SlideshowCountdownPositions.BottomLeft => HorizontalAlignment.Left,
+            SlideshowCountdownPositions.TopCenter or SlideshowCountdownPositions.BottomCenter => HorizontalAlignment.Center,
+            _ => HorizontalAlignment.Right
+        };
+        var isBottom = effective is SlideshowCountdownPositions.BottomLeft or SlideshowCountdownPositions.BottomCenter or SlideshowCountdownPositions.BottomRight;
+        SlideshowCountdownOverlay.VerticalAlignment = isBottom ? VerticalAlignment.Bottom : VerticalAlignment.Top;
+        var margin = isBottom
+            ? new Thickness(TextOverlayPictureSideGap, 0, TextOverlayPictureSideGap, TextOverlayBottomInset())
+            : new Thickness(TextOverlayPictureSideGap, TextOverlayPictureTopGap, TextOverlayPictureSideGap, 0);
+        if (SlideshowCountdownOverlay.Margin != margin) SlideshowCountdownOverlay.Margin = margin;
     }
 
     private async void SlideshowStopClicked(object? sender, RoutedEventArgs e)

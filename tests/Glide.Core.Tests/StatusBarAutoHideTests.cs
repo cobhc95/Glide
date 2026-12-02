@@ -782,14 +782,9 @@ public sealed class StatusBarAutoHideTests
             Move(window, new Point(box.Left + 30, box.Top - 5));
             Assert.False((bool)GetField(window, "_statusHoverRevealed")!);
             Move(window, new Point(box.Left + 30, box.Top + 5));
-            Assert.True((bool)GetField(window, "_statusHoverRevealed")!, "a point inside the box the bar would occupy reveals the collapsed bar");
-            Assert.True(SurfaceRect(window).Width > expandedRect.Width / 2);
-
-            Move(window, new Point(300, 100));
-            Advance(window, StatusBarAutoHide.HideDelayMs + 50);
-            Assert.False((bool)GetField(window, "_statusHoverRevealed")!);
+            Assert.False((bool)GetField(window, "_statusHoverRevealed")!, "a manually minimised bar stays minimised on hover when Auto-hide is off");
             Assert.True(Surface(window).IsVisible, "never hides the surface outright");
-            Assert.True(SurfaceRect(window).Width < expandedRect.Width / 2, "back to the single button");
+            Assert.True(SurfaceRect(window).Width < expandedRect.Width / 2, "stays on the single button");
             _ = height;
             return Task.CompletedTask;
         });
@@ -848,7 +843,7 @@ public sealed class StatusBarAutoHideTests
             Assert.Equal(expanded.Bottom, box.Bottom, 0.6);
 
             Move(window, InBar(window));
-            Assert.True((bool)GetField(window, "_statusHoverRevealed")!);
+            Assert.False((bool)GetField(window, "_statusHoverRevealed")!, "a manually minimised bar does not hover-reveal when Auto-hide is off");
             return Task.CompletedTask;
         });
     }
@@ -993,13 +988,8 @@ public sealed class StatusBarAutoHideTests
             Assert.False((bool)GetField(window, "_statusHoverRevealed")!);
 
             Move(window, InBar(window));
-            Assert.True((bool)GetField(window, "_statusHoverRevealed")!, "the bar's own spot reveals the collapsed bar");
-            Assert.True(Surface(window).IsVisible);
-
-            Move(window, new Point(200, window.Bounds.Height / 2 - 100));
-            Advance(window, StatusBarAutoHide.HideDelayMs + 50);
-            Assert.False((bool)GetField(window, "_statusHoverRevealed")!);
-            Assert.True(Surface(window).IsVisible, "hover reveal returns to the single expand button; it never hides the surface");
+            Assert.False((bool)GetField(window, "_statusHoverRevealed")!, "a manually minimised bar stays minimised on hover");
+            Assert.True(Surface(window).IsVisible, "never hides the surface outright");
             return Task.CompletedTask;
         });
     }
@@ -1018,7 +1008,7 @@ public sealed class StatusBarAutoHideTests
             Assert.False((bool)GetField(window, "_statusHoverRevealed")!, "hover reveal is off: the collapsed bar stays collapsed");
             settings.StatusShowOnHoverWhenClosed = true;
             Move(window, InBar(window));
-            Assert.True((bool)GetField(window, "_statusHoverRevealed")!);
+            Assert.False((bool)GetField(window, "_statusHoverRevealed")!, "a manually minimised bar does not hover-reveal when Auto-hide is off");
             return Task.CompletedTask;
         });
     }
@@ -1064,8 +1054,8 @@ public sealed class StatusBarAutoHideTests
             Apply(window);
             Assert.True(Collapse(window).Classes.Contains("collapsedArrow"));
 
-            Move(window, InBar(window));                                    // pointer reaches the bar's spot: bar revealed
-            Assert.False(Collapse(window).Classes.Contains("collapsedArrow"));
+            Move(window, InBar(window));                                    // manually minimised bar stays collapsed on hover
+            Assert.True(Collapse(window).Classes.Contains("collapsedArrow"));
             return Task.CompletedTask;
         });
     }
@@ -1272,12 +1262,19 @@ public sealed class StatusBarAutoHideTests
             {
                 Save("as-the-user-sees-it");
 
-                // The bar as it is when shown: live layout for an expanded bar, the revealed bar for the other two states.
-                if (state != "expanded")
+                // The bar as it is when shown: live layout for an expanded bar, the revealed bar for Auto-hide.
+                if (state == "autohide")
                 {
                     Move(window, new Point((zone.Left + zone.Right) / 2, (zone.Top + zone.Bottom) / 2));
                     Assert.True(Surface(window).IsVisible);
                     Assert.True(SurfaceRect(window).Width > 80, "the full bar is shown");
+                }
+                else if (state == "corner")
+                {
+                    Move(window, new Point((zone.Left + zone.Right) / 2, (zone.Top + zone.Bottom) / 2));
+                    Assert.True(Surface(window).Bounds.Width < 80, "manually minimised bar stays collapsed on hover");
+                    SetField(window, "_statusCollapsed", false);
+                    Apply(window);
                 }
                 var bar = SurfaceRect(window);
                 Assert.Equal(bar.Left, zone.Left, 1.0);

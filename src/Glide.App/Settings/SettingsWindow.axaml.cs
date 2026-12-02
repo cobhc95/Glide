@@ -548,6 +548,7 @@ public partial class SettingsWindow : Window
 
             SlideshowIntervalBox.Value = s.SlideshowIntervalMs;
             SelectByText(SlideshowDirectionCombo, string.IsNullOrWhiteSpace(s.SlideshowDirection) ? "Forward" : s.SlideshowDirection);
+            SelectByText(SlideshowCountdownPositionCombo, Glide.Core.Settings.SlideshowCountdownPositions.Normalize(s.SlideshowCountdownPosition));
             SelectByText(NavigationSortOrderCombo, Glide.Core.ImageSortOrder.NormalizeDisplayName(s.NavigationSortOrder));
             SelectByText(NavigationFileTypeFilterModeCombo, Glide.Core.Navigation.NavigationTypeFilterModes.Normalize(s.NavigationFileTypeFilterMode));
             NavigationFileTypeFilterExtensionsBox.Text = Glide.Core.Navigation.NavigationTypeFilter.NormalizeExtensions(s.NavigationFileTypeFilterExtensions);
@@ -803,6 +804,7 @@ public partial class SettingsWindow : Window
 
         state.SlideshowIntervalMs = (int)(SlideshowIntervalBox.Value ?? 3000);
         state.SlideshowDirection = SelectedText(SlideshowDirectionCombo, "Forward");
+        state.SlideshowCountdownPosition = Glide.Core.Settings.SlideshowCountdownPositions.Normalize(SelectedText(SlideshowCountdownPositionCombo, Glide.Core.Settings.SlideshowCountdownPositions.Default));
         state.NavigationSortOrder = Glide.Core.ImageSortOrder.NormalizeDisplayName(SelectedText(NavigationSortOrderCombo, Glide.Core.ImageSortOrder.NameDisplay));
         state.NavigationFileTypeFilterMode = Glide.Core.Navigation.NavigationTypeFilterModes.Normalize(SelectedText(NavigationFileTypeFilterModeCombo, Glide.Core.Navigation.NavigationTypeFilterModes.Off));
         state.NavigationFileTypeFilterExtensions = Glide.Core.Navigation.NavigationTypeFilter.NormalizeExtensions(NavigationFileTypeFilterExtensionsBox.Text);
@@ -2422,6 +2424,7 @@ public partial class SettingsWindow : Window
         M("status.statResolution", StatResolutionCheck); M("status.statZoom", StatZoomCheck); M("status.statFileSize", StatFileSizeCheck); M("status.statFormat", StatFormatCheck); M("status.statFileName", StatFileNameCheck);
         M("slideshow.interval", SlideshowIntervalBox); M("slideshow.loop", SlideshowLoopCheck); M("navigation.sortOrder", NavigationSortOrderCombo); M("navigation.fileTypeFilterMode", NavigationFileTypeFilterModeCombo); M("navigation.fileTypeFilterExtensions", NavigationFileTypeFilterExtensionsBox); M("navigation.sortDescending", NavigationSortDescendingCheck); M("slideshow.showQualityIndicator", SlideshowQualityIndicatorCheck); M("slideshow.crossFolders", SlideshowCrossFoldersCheck); M("slideshow.shuffle", SlideshowShuffleCheck);
         M("slideshow.direction", SlideshowDirectionCombo); M("slideshow.startFullscreen", SlideshowStartFullscreenCheck); M("slideshow.pauseInactive", SlideshowPauseInactiveCheck);
+        M("slideshow.showCountdownTimer", SlideshowCountdownTimerCheck); M("slideshow.countdownPosition", SlideshowCountdownPositionCombo);
         M("tabs.minWidth", TabMinWidthBox); M("tabs.maxWidth", TabMaxWidthBox); M("tabs.overflowArrows", TabOverflowArrowsCheck); M("tabs.detach", TabDetachCheck); M("tabs.attach", TabAttachCheck); M("tabs.closedHistory", ClosedHistoryBox);
         M("tabs.closeEmptyAfterDetach", CloseEmptyAfterDetachCheck); M("tabs.detachedHome", DetachedHomeTabCheck); M("tabs.cycleOrder", TabCycleOrderCombo); M("tabs.tooltipTextSize", TabToolTipTextSizeCombo); M("tabs.position", TabPositionCombo); M("tabs.sideAutoHide", TabSideAutoHideCheck); M("tabs.topAutoHide", TabTopAutoHideCheck);
         M("tabs.newTabPosition", NewTabPositionCombo); M("tabs.newTabPositionKey", NewTabPositionKeyCombo); M("tabs.switchToNewTabs", SwitchToNewTabsCombo); M("tabs.newTabForegroundKey", NewTabForegroundKeyCombo); M("tabs.duplicatePosition", DuplicateTabPositionCombo); M("tabs.duplicateSide", DuplicateTabSideCombo); M("tabs.afterCloseActivate", AfterTabCloseActivateCombo); M("tabs.afterCloseCustomTarget", AfterTabCloseCustomTargetCombo); M("tabs.hoverPreview", TabHoverPreviewsCheck); M("tabs.animateGifPreviews", AnimateGifPreviewsCheck); M("tabs.previewSize", TabPreviewSizeBox); M("tabs.previewResizeModifier", TabPreviewResizeModifierCombo);

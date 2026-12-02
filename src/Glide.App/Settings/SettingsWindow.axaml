@@ -925,6 +925,8 @@
                 <CheckBox x:Name="SlideshowStartFullscreenCheck" Content="Enter fullscreen when slideshow starts"/>
                 <CheckBox x:Name="SlideshowPauseInactiveCheck" Content="Pause slideshow while Glide is not the active window"/>
                 <CheckBox x:Name="SlideshowQualityIndicatorCheck" Content="Show slideshow playing indicator"/>
+                <CheckBox x:Name="SlideshowCountdownTimerCheck" Content="Show countdown timer (time remaining before next image)"/>
+                <Grid ColumnDefinitions="255,200,*" Margin="6,0,0,0"><TextBlock Text="Countdown timer position" VerticalAlignment="Center"/><ComboBox x:Name="SlideshowCountdownPositionCombo" Grid.Column="1" Width="190"><ComboBoxItem Content="Below text overlay"/><ComboBoxItem Content="Top left"/><ComboBoxItem Content="Top center"/><ComboBoxItem Content="Top right"/><ComboBoxItem Content="Bottom left"/><ComboBoxItem Content="Bottom center"/><ComboBoxItem Content="Bottom right"/></ComboBox></Grid>
             </StackPanel>
           </controls:SettingsCard>
             <controls:SettingsCard CardId="slideshow-wiw" Title="Window in Window overlays" Subtitle="Image overlays floating on top of the viewer" Icon="Overlays" IsExpanded="False">

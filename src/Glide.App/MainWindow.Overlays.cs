@@ -211,10 +211,24 @@ public partial class MainWindow
     internal Action<string>? ApplicationShutdownForTests { get; set; }
 
     /// <summary>
+    /// The Overlay X closed this window: the Closing handler persists the session and the windowed placement and lets it close,
+    /// with none of the caption-close policies that cancel a close or change the window first (see <see cref="CloseFromWholeAppOverlay"/>).
+    /// </summary>
+    private bool _closingFromWholeAppOverlayX;
+
+    /// <summary>
     /// Overlay mode's X closes this window. Only when it is the last Glide window of the process does it end the application
     /// (unchanged single-window behaviour; it must not divert into Speed Boost standby: before 5.0.8 the forced shutdown's
     /// Closing handler put the window into standby, which kept the broker acknowledging launches while the process exited).
     /// It used to shut the application down whenever the desktop lifetime was present, closing every other Glide window too.
+    /// <para>
+    /// 5.2.8: either way the close is never cancelled or turned into something else (<see cref="_closingFromWholeAppOverlayX"/>).
+    /// 5.2.7 closed a non-last window with a plain <see cref="Window.Close()"/>, which, unlike the application shutdown that
+    /// Avalonia forces through every Closing cancel, ran the caption-close policies: the "Close Glide tabs?" rule (the remembered
+    /// "Close current tab" closed the hidden current tab, and the Overlay re-placed itself, resized and centred, for the next
+    /// picture), fullscreen's "X leaves fullscreen" (which leaves Overlay first and restores the windowed size and position),
+    /// the close suppression after Home, and Speed Boost standby. The window stayed open and needed a second X.
+    /// </para>
     /// </summary>
     private void CloseFromWholeAppOverlay()
     {
@@ -223,6 +237,7 @@ public partial class MainWindow
         var otherWindows = Platform.GlideWindowRegistry.Snapshot().Count(w => !ReferenceEquals(w, this) && w.IsVisible);
         var endsApplication = WholeAppOverlayCloseEndsApplication(desktopLifetime, otherWindows);
         _diagnostics.Write("window", "whole_app_overlay_close", new { otherWindows, endsApplication });
+        _closingFromWholeAppOverlayX = true;
         if (!endsApplication) { Close(); return; }
         if (ApplicationShutdownForTests is { } seam) seam("whole_app_overlay_close");
         else App.ShutdownApplication("whole_app_overlay_close");

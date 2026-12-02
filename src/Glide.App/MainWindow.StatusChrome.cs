@@ -33,7 +33,7 @@ public partial class MainWindow
             _statusHoverRevealed = false;
             _statusHoverCollapsedRect = null;
         }
-        if (!StatusCollapsedNow && !StatusBarOptionsView.AutoHide) _statusHoverRevealed = false;
+        if (!StatusBarOptionsView.AutoHide) _statusHoverRevealed = false;
         // The rules (windowed collapse keeps the bar as its own expand button, fullscreen leaves the corner restore
         // button, Auto-hide hides until hover reveal) live in Glide.Core.Status.StatusChromePolicy.
         var visibility = Glide.Core.Status.StatusChromePolicy.Decide(new Glide.Core.Status.StatusChromeInputs(
@@ -898,11 +898,10 @@ public partial class MainWindow
     private void EvaluateStatusReveal(Point pointer, bool hideImmediately = false)
     {
         var autoHide = StatusBarOptionsView.AutoHide;
-        if (!StatusBarOptionsView.ShowStatusSurface || _statusSessionClosed || (!ImageView.IsVisible && !HomeHost.IsVisible) ||
-            (!autoHide && (!_statusCollapsed || !StatusBarOptionsView.ShowOnHoverWhenClosed)))
+        if (!autoHide || !StatusBarOptionsView.ShowStatusSurface || _statusSessionClosed || (!ImageView.IsVisible && !HomeHost.IsVisible))
         {
-            // Hover reveal is not in play. A collapsed bar left revealed (the option was switched off) returns to its button.
-            if (!autoHide && _statusHoverRevealed) { _statusHoverRevealed = false; _statusHoverCollapsedRect = null; ApplyCollapsedStatusChrome(); }
+            // Hover reveal belongs only to Auto-hide; a manually minimised status bar stays minimised until expanded.
+            if (_statusHoverRevealed) { _statusHoverRevealed = false; _statusHoverCollapsedRect = null; ApplyCollapsedStatusChrome(); }
             StopStatusHideTimer();
             return;
         }

@@ -207,6 +207,14 @@
                                   IconBrush="{DynamicResource BrushAccent}" StrokeWidth="2.1"/>
         </Border>
 
+        <Border x:Name="SlideshowCountdownOverlay" IsVisible="False" IsHitTestVisible="False"
+                HorizontalAlignment="Right" VerticalAlignment="Top" Margin="15,28,15,0" ZIndex="1495"
+                Background="#BF15191E" BorderBrush="#66FFFFFF" BorderThickness="1"
+                CornerRadius="6" Padding="8,3">
+          <TextBlock x:Name="SlideshowCountdownText" Text="" FontSize="12.5" FontWeight="SemiBold"
+                     Foreground="#F0FFFFFF" FontFamily="Consolas, Segoe UI, sans-serif"/>
+        </Border>
+
 
         <Border x:Name="ViewerStatusSurface" Classes="statusSurface legacyViewerStatus" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="14,0,14,14" ZIndex="400">
           <Grid x:Name="StatusLayoutGrid" ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto" Margin="10,3,4,3" ColumnSpacing="8" RowSpacing="4">

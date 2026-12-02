@@ -4,6 +4,16 @@ All notable changes to Glide Image Viewer are documented here. The format is bas
 [Keep a Changelog](https://keepachangelog.com/), and the project uses dotted feature releases with
 hyphenated follow-up corrections (for example `4.2.0-1`).
 
+## [5.2.8] - 2026-12-02
+
+### Added
+- Slideshow: opt-in **countdown timer** showing the time remaining before the next image advances. Enable it from the slideshow start prompt or **Settings > Slideshow & overlays > Show slideshow countdown timer**, and choose its position — including **Below text overlay**, which dynamically follows the text overlay wherever it is placed (over the picture, custom Alt+dragged position, title bar, or vertical tab pane).
+- Slideshow: pausing a slideshow now **preserves the remaining time** instead of resetting the interval; resuming continues from where it paused, while stopping (`Esc` or the Stop button) resets the timer.
+
+### Fixed
+- Status bar: pressing the **minimise (`—`)** button when **Auto-hide** is off now keeps the status bar fully minimised (just the expand button) instead of auto-reappearing on mouse hover. Hover-reveal now belongs exclusively to the Auto-hide feature.
+- Overlay mode: with more than one Glide window open, the Overlay's X (new in 5.2.7) could fail to close the window on the first press. Instead the Overlay jumped to another size and position, for example to the centre of the screen, and needed a second X. Because Overlay mode hides the tabs, the X ran the normal close rules: it closed only the current tab, which you can't see in Overlay, or showed "Close Glide tabs?". One press now closes that window and all its tabs straight away, as the Overlay X did in 5.2.6. The window doesn't leave Overlay, resize or move first. The last window still exits Glide, and the next normal window opens at its usual windowed size and position.
+
 ## [5.2.7] - 2026-12-01
 
 ### Changed

@@ -130,6 +130,149 @@ public sealed class OverlayMultiWindowTests
         });
     }
 
+    // ---- 5.2.8: one press of the Overlay X closes the window, with nothing happening to it first -------------------
+
+    /// <summary>What happened to a window between the Overlay X press and its Closed event.</summary>
+    private sealed class CloseRecorder
+    {
+        public List<string> Changes { get; } = new();
+        public bool Closed { get; private set; }
+        public bool? OverlayModeAtClosing { get; private set; }
+        public int? TabsAtClosing { get; private set; }
+        public int? TabsAtClosed { get; private set; }
+
+        public CloseRecorder(MainWindow window)
+        {
+            var position = window.Position;
+            window.PositionChanged += (_, _) => { if (!Closed && window.Position != position) Changes.Add($"position {position} -> {window.Position}"); };
+            window.PropertyChanged += (_, e) =>
+            {
+                if (Closed) return;
+                if (e.Property == Window.WidthProperty || e.Property == Window.HeightProperty || e.Property == Window.WindowStateProperty)
+                    Changes.Add($"{e.Property.Name} {e.OldValue} -> {e.NewValue}");
+            };
+            // Subscribed after the window's own Closing handler, so this sees what that handler did.
+            window.Closing += (_, _) =>
+            {
+                OverlayModeAtClosing ??= (bool)GetField(window, "_wholeAppOverlayMode")!;
+                TabsAtClosing ??= ((WorkspaceState)GetField(window, "_workspace")!).Tabs.Count;
+            };
+            window.Closed += (_, _) =>
+            {
+                TabsAtClosed = ((WorkspaceState)GetField(window, "_workspace")!).Tabs.Count;
+                if (!(bool)GetField(window, "_wholeAppOverlayMode")!) Changes.Add("left Overlay mode");
+                Closed = true;
+            };
+        }
+    }
+
+    /// <summary>Two image tabs (Overlay hides the tab strip) and a close policy that, for a caption X, would not close the window.</summary>
+    private static void PrepareCloseScenario(MainWindow window, string policy)
+    {
+        var settings = OverlayRound3Tests.Settings(window);
+        settings.ConfirmCloseMultipleTabs = true;
+        settings.RememberedMultiTabCloseChoice = policy == "ask" ? "Ask" : "Close current tab";
+        var workspace = (WorkspaceState)GetField(window, "_workspace")!;
+        workspace.Reset(new TabState[]
+        {
+            new ImageTabState(Guid.NewGuid(), Path.Combine(Path.GetTempPath(), "glide-overlay-close-a.png")),
+            new ImageTabState(Guid.NewGuid(), Path.Combine(Path.GetTempPath(), "glide-overlay-close-b.png")),
+        }, 0);
+        if (policy == "home") SetField(window, "_suppressCloseUntilTick", Environment.TickCount64 + 60_000);
+        Invoke(window, "EnterWholeAppOverlayMode", "test");
+        Dispatcher.UIThread.RunJobs();
+    }
+
+    private static void AssertClosedUntouched(CloseRecorder recorder)
+    {
+        Assert.True(recorder.Closed, "one press of the Overlay X closes the window");
+        Assert.True(recorder.OverlayModeAtClosing, "the window does not leave Overlay mode before it closes");
+        Assert.Equal(2, recorder.TabsAtClosing);   // no tab is closed instead of the window
+        Assert.Equal(2, recorder.TabsAtClosed);
+        Assert.Empty(recorder.Changes);              // no resize, move (recentre) or state change first
+    }
+
+    [Theory]
+    [InlineData("close current tab")]   // the remembered "Close Glide tabs?" choice: the hidden tab closed, the Overlay re-placed itself
+    [InlineData("ask")]                 // the "Close Glide tabs?" dialog
+    [InlineData("home")]                // the close suppression after a title-bar Home press
+    public async Task Overlay_X_with_another_window_open_closes_its_window_at_once_without_changing_it_first(string policy)
+    {
+        await OnTwoWindows(async (first, open) =>
+        {
+            var second = await open();
+            Invoke(second, "EnterWholeAppOverlayMode", "test");
+            PrepareCloseScenario(first, policy);
+            var shutdowns = new List<string>();
+            first.ApplicationShutdownForTests = shutdowns.Add;
+            second.ApplicationShutdownForTests = shutdowns.Add;
+            var recorder = new CloseRecorder(first);
+
+            OverlayCloseButton(first).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            for (var i = 0; i < 4; i++) { Dispatcher.UIThread.RunJobs(); await Task.Delay(5); }
+
+            AssertClosedUntouched(recorder);
+            Assert.Empty(shutdowns);
+            Assert.True(second.IsVisible, "the other window stays open");
+            Assert.True((bool)GetField(second, "_wholeAppOverlayMode")!, "and stays in Overlay mode");
+        });
+    }
+
+    [Theory]
+    [InlineData("close current tab")]
+    [InlineData("ask")]
+    [InlineData("home")]
+    public async Task Overlay_X_of_the_last_window_shuts_down_at_once_without_changing_it_first(string policy)
+    {
+        await OnTwoWindows(async (only, _) =>
+        {
+            PrepareCloseScenario(only, policy);
+            var recorder = new CloseRecorder(only);
+            var shutdowns = new List<string>();
+            // The application shutdown closes every window the way Avalonia's desktop lifetime does: Closing runs, its Cancel is ignored.
+            only.ApplicationShutdownForTests = reason =>
+            {
+                shutdowns.Add(reason);
+                typeof(Window).GetMethod("CloseCore", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                    .Invoke(only, new object[] { WindowCloseReason.ApplicationShutdown, true, true });
+            };
+
+            OverlayCloseButton(only).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            for (var i = 0; i < 4; i++) { Dispatcher.UIThread.RunJobs(); await Task.Delay(5); }
+
+            Assert.Equal(new[] { "whole_app_overlay_close" }, shutdowns);
+            AssertClosedUntouched(recorder);
+        });
+    }
+
+    [Fact]
+    public async Task Overlay_X_saves_the_windowed_placement_not_the_overlay_geometry()
+    {
+        await OnTwoWindows(async (first, open) =>
+        {
+            var second = await open();
+            first.Width = 1000; first.Height = 700;
+            first.Position = new Avalonia.PixelPoint(120, 90);
+            for (var i = 0; i < 4; i++) { Dispatcher.UIThread.RunJobs(); await Task.Delay(5); }
+            Invoke(first, "EnterWholeAppOverlayMode", "test");
+            // The Overlay is moved and resized somewhere else.
+            first.Position = new Avalonia.PixelPoint(700, 400);
+            first.Width = 320; first.Height = 240;
+            Dispatcher.UIThread.RunJobs();
+            var settings = OverlayRound3Tests.Settings(first);
+            settings.RememberWindowPlacement = true;
+
+            OverlayCloseButton(first).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            for (var i = 0; i < 4; i++) { Dispatcher.UIThread.RunJobs(); await Task.Delay(5); }
+
+            Assert.False(first.IsVisible);
+            Assert.Equal((120, 90, 1000.0, 700.0, false),
+                (settings.WindowX, settings.WindowY, settings.WindowWidth, settings.WindowHeight, settings.WindowWasMaximized));
+            var saved = SettingsStore.Load();
+            Assert.Equal((120, 90, 1000.0, 700.0), (saved.WindowX, saved.WindowY, saved.WindowWidth, saved.WindowHeight));
+        });
+    }
+
     [Theory]
     [InlineData(true, 0, true)]
     [InlineData(true, 1, false)]

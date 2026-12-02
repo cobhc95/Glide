@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Avalonia.Threading;
 using Glide.App.Controls;
 
@@ -28,6 +29,7 @@ public sealed class SlideshowSessionController : IDisposable
     private readonly Func<Task> _presentCurrent;
     private readonly Action _updateUi;
     private readonly Action<string, object?> _diagnostic;
+    private readonly Func<TimeSpan> _clock;
     private readonly Random _random = new();
     private ViewerViewSnapshot? _startView;
     private bool _startFullscreen;
@@ -35,9 +37,23 @@ public sealed class SlideshowSessionController : IDisposable
     private bool _disposed;
     private int _tickInFlight;
     private long _sessionGeneration;
+    private TimeSpan _remaining;
+    private TimeSpan _startedAt;
 
     public bool IsRunning { get; private set; }
     public bool IsActive { get; private set; }
+
+    /// <summary>Time remaining before the next slideshow advance. Freezes while paused; resets to zero when stopped.</summary>
+    public TimeSpan RemainingTime
+    {
+        get
+        {
+            if (!IsActive) return TimeSpan.Zero;
+            if (!IsRunning) return _remaining;
+            var left = _remaining - (_clock() - _startedAt);
+            return left > TimeSpan.Zero ? left : TimeSpan.Zero;
+        }
+    }
 
     public SlideshowSessionController(
         DispatcherTimer timer, Func<bool> canStart, Func<int> count, Func<int> index,
@@ -46,7 +62,7 @@ public sealed class SlideshowSessionController : IDisposable
         Func<Task<bool>> configure, Func<ViewerViewSnapshot> captureView, Action<ViewerViewSnapshot> restoreView,
         Func<bool> isFullscreen, Action toggleFullscreen, Func<int, Task<bool>> tryFolder,
         Func<int, Task> moveToEdge, Func<int, Task> move, Func<int, Task> select, Func<Task> presentCurrent,
-        Action updateUi, Action<string, object?> diagnostic)
+        Action updateUi, Action<string, object?> diagnostic, Func<TimeSpan>? clock = null)
     {
         _timer = timer; _canStart = canStart; _count = count; _index = index;
         _crossFolders = crossFolders; _loop = loop; _shuffle = shuffle; _direction = direction;
@@ -55,6 +71,7 @@ public sealed class SlideshowSessionController : IDisposable
         _isFullscreen = isFullscreen; _toggleFullscreen = toggleFullscreen; _tryFolder = tryFolder;
         _moveToEdge = moveToEdge; _move = move; _select = select; _presentCurrent = presentCurrent;
         _updateUi = updateUi; _diagnostic = diagnostic;
+        _clock = clock ?? (() => Stopwatch.GetElapsedTime(0));
         _timer.Tick += TimerTick;
     }
 
@@ -84,15 +101,20 @@ public sealed class SlideshowSessionController : IDisposable
     {
         if (!IsActive || !IsRunning) return;
         Interlocked.Increment(ref _sessionGeneration);
-        IsRunning = false; _timer.Stop(); _updateUi(); _diagnostic("paused", new { index = _index(), count = _count() });
+        var left = _remaining - (_clock() - _startedAt);
+        _remaining = left > TimeSpan.Zero ? left : TimeSpan.Zero;
+        IsRunning = false; _timer.Stop(); _updateUi(); _diagnostic("paused", new { index = _index(), count = _count(), remainingMs = (int)_remaining.TotalMilliseconds });
     }
 
     public void Resume()
     {
         if (!IsActive || IsRunning || (_count() <= 1 && !_crossFolders())) return;
         Interlocked.Increment(ref _sessionGeneration);
-        IsRunning = true; SetTimer(); _timer.Start(); _updateUi();
-        _diagnostic("resumed", new { index = _index(), count = _count(), intervalMs = _intervalMs() });
+        IsRunning = true;
+        var resumeFor = _remaining > TimeSpan.Zero ? _remaining : FullInterval();
+        StartTimerFor(resumeFor);
+        _updateUi();
+        _diagnostic("resumed", new { index = _index(), count = _count(), intervalMs = _intervalMs(), remainingMs = (int)resumeFor.TotalMilliseconds });
     }
 
     /// <summary>Restarts the full interval from now (a new image was shown). No-op when paused or stopped.</summary>
@@ -124,7 +146,7 @@ public sealed class SlideshowSessionController : IDisposable
     {
         if (!IsActive && !IsRunning) return;
         Interlocked.Increment(ref _sessionGeneration);
-        IsRunning = false; IsActive = false; _pausedForInactivity = false; _timer.Stop();
+        IsRunning = false; IsActive = false; _pausedForInactivity = false; _remaining = TimeSpan.Zero; _timer.Stop();
         _diagnostic("stopped", new { restoreStartingMode }); _updateUi();
         if (!restoreStartingMode) { _startView = null; return; }
         if (_startView is { } view) _restoreView(view);
@@ -191,7 +213,33 @@ public sealed class SlideshowSessionController : IDisposable
     private int SafeIndex() { try { return _index(); } catch { return -1; } }
     private int SafeCount() { try { return _count(); } catch { return -1; } }
 
-    private Task AdvanceAsync() => _presentCurrent();
-    private void SetTimer() => _timer.Interval = TimeSpan.FromMilliseconds(Math.Clamp(_intervalMs(), 250, 600000));
+    private async Task AdvanceAsync()
+    {
+        await _presentCurrent().ConfigureAwait(true);
+        if (IsActive && IsRunning && !_disposed)
+        {
+            _timer.Stop();
+            SetTimer();
+            _timer.Start();
+        }
+    }
+
+    private TimeSpan FullInterval() => TimeSpan.FromMilliseconds(Math.Clamp(_intervalMs(), 250, 600000));
+    private void SetTimer()
+    {
+        var full = FullInterval();
+        _remaining = full;
+        _startedAt = _clock();
+        _timer.Interval = full;
+    }
+
+    private void StartTimerFor(TimeSpan duration)
+    {
+        var clamped = duration < TimeSpan.FromMilliseconds(50) ? TimeSpan.FromMilliseconds(50) : duration;
+        _remaining = duration;
+        _startedAt = _clock();
+        _timer.Interval = clamped;
+        _timer.Start();
+    }
     public void Dispose() { if (_disposed) return; Interlocked.Increment(ref _sessionGeneration); _disposed = true; _timer.Tick -= TimerTick; _timer.Stop(); }
 }

@@ -40,6 +40,7 @@ public partial class MainWindow
         CornerCounterHost.IsVisible = wanted;
         ReserveSideTabSpaceForTextOverlay();
         LayoutTitleBarTextOverlay();
+        UpdateSlideshowCountdownLayout();
     }
 
     /// <summary>Moves the text overlay to its place; returns true when it is over the picture (normal layout applies).</summary>
@@ -96,6 +97,7 @@ public partial class MainWindow
         }
         ReserveSideTabSpaceForTextOverlay();
         LayoutTitleBarTextOverlay();
+        UpdateSlideshowCountdownLayout();
         return overPicture;
     }
 
@@ -137,8 +139,9 @@ public partial class MainWindow
         (x, y) = TextOverlayLayout.ClampOffset(OverlayOptionsView.PictureCounterAnchor(SideTabsActive), ImageView.Bounds.Width, ImageView.Bounds.Height,
             CornerCounterHost.Bounds.Width, CornerCounterHost.Bounds.Height, x, y, TextOverlayPictureSideGap, TextOverlayPictureTopGap, TextOverlayBottomInset(), TextOverlayClampInset);
         var current = CornerCounterHost.RenderTransform as TranslateTransform;
-        if (x == 0 && y == 0) { if (current is not null) CornerCounterHost.RenderTransform = null; return; }
+        if (x == 0 && y == 0) { if (current is not null) CornerCounterHost.RenderTransform = null; UpdateSlideshowCountdownLayout(); return; }
         if (current is null || current.X != x || current.Y != y) CornerCounterHost.RenderTransform = new TranslateTransform(x, y);
+        UpdateSlideshowCountdownLayout();
     }
 
     /// <summary>The side tab pane leaves room for the text overlay at its top or bottom; also follows pane visibility (auto-hide).</summary>

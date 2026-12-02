@@ -55,6 +55,8 @@ public readonly struct SlideshowOptions(GlideSettingsState settings)
     public bool RightClickStops => settings.SlideshowRightClickStops;
     public string LeftClickAction => settings.SlideshowLeftClickAction;
     public bool ShowQualityIndicator => settings.SlideshowShowQualityIndicator;
+    public bool ShowCountdownTimer => settings.SlideshowShowCountdownTimer;
+    public string CountdownPosition => SlideshowCountdownPositions.Normalize(settings.SlideshowCountdownPosition);
 }
 
 /// <summary>Read-only view of the settings for Glide's Explorer tab.</summary>

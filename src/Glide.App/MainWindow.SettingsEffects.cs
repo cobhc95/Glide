@@ -52,7 +52,12 @@ public partial class MainWindow
         // The slideshow controller reads its options through lambdas over _settings.
         [SettingEffectOwner.Slideshow] = new(Ids(
             "slideshow.interval", "slideshow.loop", "slideshow.crossFolders", "slideshow.shuffle", "slideshow.direction",
-            "slideshow.startFullscreen", "slideshow.pauseInactive"), ReadAtUse),
+            "slideshow.startFullscreen", "slideshow.pauseInactive", "slideshow.showCountdownTimer", "slideshow.countdownPosition"),
+            static (w, ids) =>
+            {
+                if (ids.Contains("slideshow.showCountdownTimer") || ids.Contains("slideshow.countdownPosition"))
+                    w.UpdateSlideshowCountdownUi();
+            }),
         // Status-bar statistics only feed UpdateStatusStats.
         [SettingEffectOwner.StatusBar] = new(Ids(
             "status.statIndex", "status.statResolution", "status.statZoom", "status.statFileSize", "status.statFormat", "status.statFileName"),

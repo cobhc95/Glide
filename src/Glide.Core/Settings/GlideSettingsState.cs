@@ -434,6 +434,8 @@ public sealed record GlideSettingsState
     // What a left-click on the picture does while a slideshow is active (see SlideshowLeftClickActions).
     public string SlideshowLeftClickAction { get; set; } = "Pause / resume slideshow";
     public bool SlideshowShowQualityIndicator { get; set; } = true;
+    public bool SlideshowShowCountdownTimer { get; set; } = false;
+    public string SlideshowCountdownPosition { get; set; } = SlideshowCountdownPositions.Default;
 
     // Tabs & Workspace (only the currently implemented subset is active in UI)
     public int TabMinWidth { get; set; } = 120;

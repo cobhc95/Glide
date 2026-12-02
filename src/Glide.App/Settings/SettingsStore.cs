@@ -389,6 +389,7 @@ public static class SettingsStore
     {
         if (sourceSchema >= GestureFoldSchema) return;
         state.SlideshowLeftClickAction = Glide.Core.Settings.SlideshowLeftClickActions.Normalize(state.SlideshowLeftClickAction);
+        state.SlideshowCountdownPosition = Glide.Core.Settings.SlideshowCountdownPositions.Normalize(state.SlideshowCountdownPosition);
         state.FoldLegacyMouseToggles();
     }
 
@@ -697,6 +698,7 @@ public static class SettingsStore
             // (An earlier unreleased 5.0.0 build stored StatusRevealZoneHeight; that key is gone and is ignored when present.)
             loaded.StatusRevealZoneExpand = Glide.Core.StatusBarAutoHide.NormalizeRevealZoneExpand(loaded.StatusRevealZoneExpand);
             loaded.SlideshowLeftClickAction = Glide.Core.Settings.SlideshowLeftClickActions.Normalize(loaded.SlideshowLeftClickAction);
+            loaded.SlideshowCountdownPosition = Glide.Core.Settings.SlideshowCountdownPositions.Normalize(loaded.SlideshowCountdownPosition);
             loaded.NavigationSortOrder = Glide.Core.ImageSortOrder.NormalizeDisplayName(loaded.NavigationSortOrder);
             loaded.NavigationFileTypeFilterMode = Glide.Core.Navigation.NavigationTypeFilterModes.Normalize(loaded.NavigationFileTypeFilterMode);
             loaded.NavigationFileTypeFilterExtensions = Glide.Core.Navigation.NavigationTypeFilter.NormalizeExtensions(loaded.NavigationFileTypeFilterExtensions);

@@ -39,6 +39,7 @@ public static class SettingActionCatalog
         ["status.alignment"] = ["Center", "Left", "Right"],
         ["status.fitScope"] = ["Only the current image", "This session", "This session and future sessions"],
         ["slideshow.direction"] = ["Forward", "Backward"],
+        ["slideshow.countdownPosition"] = ["Below text overlay", "Top left", "Top center", "Top right", "Bottom left", "Bottom center", "Bottom right"],
         ["navigation.fileTypeFilterMode"] = ["Off", "Only these types", "All except these types"],
         ["navigation.sortOrder"] = ["Name (like Explorer)", "Name (plain characters)", "Type", "Size", "Date modified", "Date created"],
         ["tabs.cycleOrder"] = ["Tab order", "Most recently used"],
