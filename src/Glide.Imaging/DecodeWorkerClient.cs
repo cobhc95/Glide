@@ -646,8 +646,11 @@ public sealed partial class DecodeWorkerClient
                     else if (frame is null) break;
                 }
             }
-            catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidDataException or InvalidOperationException or OutOfMemoryException) { }
-            owner.OnSessionBroken(this);
+            // Any failure here means the session is unusable. This is a dedicated thread: an exception that leaves it
+            // ends Glide, so nothing may escape (the helper is restarted by OnSessionBroken).
+            catch (Exception) { }
+            try { owner.OnSessionBroken(this); }
+            catch (Exception) { }
         }
     }
 

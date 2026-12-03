@@ -682,9 +682,13 @@ bool WriteDump(EXCEPTION_POINTERS* pointers, DWORD threadId, wchar_t* path, size
     if (!g_writeDump || !g_dumpFolder[0]) return false;
     SYSTEMTIME now{};
     GetSystemTime(&now);
-    if (swprintf_s(path, pathChars, L"%s\\glide-%04u%02u%02u-%02u%02u%02u%03u-%lu.dmp", g_dumpFolder, now.wYear, now.wMonth, now.wDay, now.wHour,
-                   now.wMinute, now.wSecond, now.wMilliseconds, GetCurrentProcessId()) < 0)
+    // 5.2.9: truncating form (-1 when it does not fit): swprintf_s would end the process through the invalid-parameter handler.
+    if (_snwprintf_s(path, pathChars, _TRUNCATE, L"%s\\glide-%04u%02u%02u-%02u%02u%02u%03u-%lu.dmp", g_dumpFolder, now.wYear, now.wMonth,
+                     now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, GetCurrentProcessId()) < 0)
+    {
+        path[0] = 0;
         return false;
+    }
     const HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) { path[0] = 0; return false; }
     MINIDUMP_EXCEPTION_INFORMATION exception{};
@@ -941,9 +945,12 @@ void ToNtPath(const wchar_t* dos, wchar_t* nt, size_t ntChars)
 {
     nt[0] = 0;
     if (!dos || !*dos) return;
-    if (wcsncmp(dos, L"\\\\?\\", 4) == 0) swprintf_s(nt, ntChars, L"\\??\\%s", dos + 4);
-    else if (wcsncmp(dos, L"\\\\", 2) == 0) swprintf_s(nt, ntChars, L"\\??\\UNC\\%s", dos + 2);
-    else swprintf_s(nt, ntChars, L"\\??\\%s", dos);
+    // 5.2.9: truncating forms; a path that does not fit leaves `nt` empty (the CreateFileW fallback is used) instead of ending the process.
+    int written;
+    if (wcsncmp(dos, L"\\\\?\\", 4) == 0) written = _snwprintf_s(nt, ntChars, _TRUNCATE, L"\\??\\%s", dos + 4);
+    else if (wcsncmp(dos, L"\\\\", 2) == 0) written = _snwprintf_s(nt, ntChars, _TRUNCATE, L"\\??\\UNC\\%s", dos + 2);
+    else written = _snwprintf_s(nt, ntChars, _TRUNCATE, L"\\??\\%s", dos);
+    if (written < 0) nt[0] = 0;
 }
 } // namespace
 
@@ -970,7 +977,8 @@ extern "C" __declspec(dllexport) int __cdecl GlideSetCrashRole(int role)
     g_role = role == 1 ? 1 : 0;
     if (g_role == 1 && g_folder[0])
     {
-        if (swprintf_s(g_dumpFolder, L"%s\\crash-dumps\\helper", g_folder) < 0) g_dumpFolder[0] = 0;
+        // 5.2.9: truncating form; a folder too long for the buffer means no dumps (never a cut-off path, never a process end).
+        if (_snwprintf_s(g_dumpFolder, _TRUNCATE, L"%s\\crash-dumps\\helper", g_folder) < 0) g_dumpFolder[0] = 0;
         if (g_dumpFolder[0]) CreateDirectoryW(g_dumpFolder, nullptr);
     }
     BuildIdentity();
@@ -982,10 +990,12 @@ extern "C" __declspec(dllexport) int __cdecl GlideInstallCrashCapture(const wcha
 {
     if (!folder || !*folder) return 0;
     if (InterlockedCompareExchange(&g_installed, 1, 0) != 0) return 1;
-    wcsncpy_s(g_folder, folder, _TRUNCATE);
-    if (swprintf_s(g_dumpFolder, L"%s\\crash-dumps", g_folder) < 0) g_dumpFolder[0] = 0;
+    // 5.2.9: truncating forms throughout. A data folder too long for these buffers means no crash.log and no dumps (the handlers are
+    // still installed); never a cut-off path, and never the invalid-parameter handler that swprintf_s calls on overflow (process end).
+    if (wcsncpy_s(g_folder, folder, _TRUNCATE) != 0) g_folder[0] = 0;
+    if (!g_folder[0] || _snwprintf_s(g_dumpFolder, _TRUNCATE, L"%s\\crash-dumps", g_folder) < 0) g_dumpFolder[0] = 0;
     if (g_dumpFolder[0]) CreateDirectoryW(g_dumpFolder, nullptr);
-    if (swprintf_s(g_logPath, L"%s\\crash.log", g_folder) < 0) g_logPath[0] = 0;
+    if (!g_folder[0] || _snwprintf_s(g_logPath, _TRUNCATE, L"%s\\crash.log", g_folder) < 0) g_logPath[0] = 0;
     ToNtPath(g_logPath, g_logNtPath, sizeof(g_logNtPath) / sizeof(g_logNtPath[0]));
     if (version) WideCharToMultiByte(CP_UTF8, 0, version, -1, g_version, static_cast<int>(sizeof(g_version)), nullptr, nullptr);
     g_version[sizeof(g_version) - 1] = 0;

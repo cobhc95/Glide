@@ -161,7 +161,7 @@ public partial class MainWindow
     {
         // Already completed or undone while the neighbour was loading: no notice.
         if (_pendingDeletes.Entries.All(e => e.Id != entry.Id)) return;
-        var text = new TextBlock
+        var text = new Glide.App.Controls.SafeTextBlock
         {
             Text = $"Deleting {Path.GetFileName(entry.Path)} permanently…", FontSize = 13, FontWeight = FontWeight.SemiBold, Foreground = Brushes.White,
             VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 340

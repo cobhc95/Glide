@@ -94,7 +94,7 @@ internal sealed class BatchRenameDialog : Window
     private readonly StackPanel _presetList = new() { Spacing = 2 };
 
     public ItemsControl PreviewList { get; } = new() { Name = "BatchRenamePreview" };
-    public TextBlock StatusText { get; } = new() { Name = "BatchRenameStatus", TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis };
+    public TextBlock StatusText { get; } = new SafeTextBlock { Name = "BatchRenameStatus", TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis };
     public Button UndoButton { get; } = new() { Name = "BatchRenameUndo", Content = "↶ Undo last rename" };
     public Button RenameButton { get; } = new() { Name = "BatchRenameAccept", Content = "Rename", MinWidth = 100, IsDefault = true, IsEnabled = false };
     public Button CancelButton { get; } = new() { Name = "BatchRenameCancel", Content = "Cancel", MinWidth = 80, IsCancel = true };
@@ -431,9 +431,9 @@ internal sealed class BatchRenameDialog : Window
     {
         if (item is null) return new TextBlock();
         var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("4*,6*,110") };
-        var old = new TextBlock { Name = "OldNameText", Text = item.OldName, Foreground = TextBrush, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(8, 7), VerticalAlignment = VerticalAlignment.Center };
+        var old = new SafeTextBlock { Name = "OldNameText", Text = item.OldName, Foreground = TextBrush, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(8, 7), VerticalAlignment = VerticalAlignment.Center };
 
-        var after = new TextBlock { Name = "NewNameText", TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(8, 7), VerticalAlignment = VerticalAlignment.Center, Foreground = TextBrush };
+        var after = new SafeTextBlock { Name = "NewNameText", TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(8, 7), VerticalAlignment = VerticalAlignment.Center, Foreground = TextBrush };
         var status = new TextBlock { Name = "RowStatus", FontSize = 12, Margin = new Thickness(8, 7), VerticalAlignment = VerticalAlignment.Center };
         var bad = item.HasProblem;
         if (item.Skipped)

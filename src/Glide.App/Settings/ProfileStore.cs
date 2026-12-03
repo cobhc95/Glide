@@ -126,10 +126,15 @@ public static class ProfileStore
             var json = File.ReadAllText(path);
             var document = JsonSerializer.Deserialize(json, AppJsonContext.Default.ProfileDocument) ?? NewDocument();
             document.Profiles ??= new();
+            // 5.2.9: a hand-edited or damaged file can hold "null" rows or rows without settings; they are skipped (every
+            // caller reads p.Id / p.Settings, and an exception in a Settings click handler is not caught).
+            document.Profiles.RemoveAll(p => p?.Settings is null);
+            foreach (var profile in document.Profiles) profile.Name ??= "Profile";
             if (document.Schema == 1 || (document.Profiles.Count == 0 && document.Slots is { Count: > 0 }))
             {
                 foreach (var pair in document.Slots ?? new())
                 {
+                    if (pair.Value is null) continue;
                     var number = pair.Key.StartsWith("profile", StringComparison.OrdinalIgnoreCase) ? pair.Key[7..] : pair.Key;
                     document.Profiles.Add(new StoredProfile { Id = Guid.NewGuid(), Name = $"Profile {number}", Settings = pair.Value.CloneState() });
                 }

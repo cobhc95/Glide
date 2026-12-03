@@ -437,7 +437,9 @@ public static partial class DecodeCrashGuard
             .OrderByDescending(r => r.EndedUtcTicks).ToList();
     }
 
-    private static bool IsAlive(int pid, long startTicks)
+    /// <summary>True when process <paramref name="pid"/> is still running and started at <paramref name="startTicks"/> (UTC ticks), so a
+    /// reused process id is not mistaken for it. 5.2.9: also the liveness check of the start-up crash-loop breaker (Glide StartupHealth).</summary>
+    internal static bool IsAlive(int pid, long startTicks)
     {
         try
         {

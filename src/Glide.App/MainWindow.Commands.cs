@@ -889,10 +889,21 @@ public partial class MainWindow
     private MainWindowCommandDispatcher CreateCommandDispatcher()
     {
         // Commands call the same methods the buttons do (no fake click events). Fire keeps the old fire-and-forget timing of the
-        // async click handlers: the command completes at once and an exception surfaces like an async void handler's.
+        // async click handlers: the command completes at once; a later failure is caught and logged in FireAndForget.
         static Task Run(Action action) { action(); return Task.CompletedTask; }
-        static Task Fire(Func<Task> action) { FireAndForget(action); return Task.CompletedTask; }
-        static async void FireAndForget(Func<Task> action) => await action();
+        Task Fire(Func<Task> action) { FireAndForget(action); return Task.CompletedTask; }
+        // 5.2.9: nothing awaits this, so a failure is caught here (noted in crash.log and the trace, like ExecuteCommandAsync's
+        // catch-all) instead of escaping as an async void exception.
+        async void FireAndForget(Func<Task> action)
+        {
+            try { await action(); }
+            catch (OperationCanceledException) { /* cancellation is the expected way to stop this work */ }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                RecoveredErrorLog.Note("command_failed", ex);
+                _diagnostics.Write("input", "command_failed", new { error = ex.GetType().Name, ex.Message });
+            }
+        }
         var actions = new Dictionary<GlideCommand, Func<Task>>
         {
             [GlideCommand.OpenFile] = () => Fire(OpenImageFromPickerAsync), [GlideCommand.OpenFolder] = () => Fire(OpenFolderFromPickerAsync),

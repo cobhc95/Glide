@@ -422,8 +422,9 @@ public partial class MainWindow
         Panel? folderPreviewHost = null;
         var folderPreviewSize = (Width: 0, Height: 0);
         Control content;
-        // Icon-mode captions wrap and always end a clipped name with an ellipsis (see CaptionTextBlock).
-        var nameBlock = ExplorerViewModes.IsIconMode(mode) ? new Glide.App.Controls.CaptionTextBlock() : new TextBlock();
+        // Icon-mode captions wrap and always end a clipped name with an ellipsis (see CaptionTextBlock). 5.2.9: SafeTextBlock,
+        // so a name Avalonia cannot lay out is shown plainly instead of ending Glide from the render pass.
+        SafeTextBlock nameBlock = ExplorerViewModes.IsIconMode(mode) ? new Glide.App.Controls.CaptionTextBlock() : new SafeTextBlock();
         nameBlock.Text = entry.Name;
         nameBlock.FontSize = 12.5;
         nameBlock.TextTrimming = TextTrimming.CharacterEllipsis;
@@ -569,7 +570,7 @@ public partial class MainWindow
             grid.Children.Add(nameCell);
             TextBlock Cell(string text, int column, bool right = false)
             {
-                var tb = new TextBlock
+                var tb = new SafeTextBlock
                 {
                     Text = text, FontSize = 12.5, TextTrimming = TextTrimming.CharacterEllipsis,
                     VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center, Margin = new Thickness(8, 0),
@@ -717,7 +718,7 @@ public partial class MainWindow
         var built = new List<TextBlock>(lines.Count);
         for (var i = 0; i < lines.Count; i++)
         {
-            var line = new TextBlock
+            var line = new SafeTextBlock
             {
                 Text = lines[i], FontSize = 11, Height = ExplorerViewModes.InfoLineHeight, LineHeight = ExplorerViewModes.InfoLineHeight,
                 TextAlignment = TextAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, MaxLines = 1
@@ -936,7 +937,7 @@ public partial class MainWindow
     /// <summary>Tile tooltip: the path, plus size and modified time for files (same text as before, from the listing).</summary>
     private static string BrowserTooltipText(ExplorerEntry entry) => entry.IsDirectory
         ? entry.Path
-        : $"{entry.Path}\n{entry.Size / 1024d / 1024d:F2} MB\nModified {entry.Modified:g}";
+        : $"{entry.Path}\n{entry.Size / 1024d / 1024d:F2} MB\nModified {ExplorerModel.FormatDate(entry.Modified)}";
 
     private async Task LoadBrowserThumbnailAsync(ExplorerEntry entry, Image target, Control? fallback, int width, CancellationToken token, long generation,
         ThumbnailPriority priority = ThumbnailPriority.Visible, long order = 0)
@@ -1149,7 +1150,7 @@ public partial class MainWindow
             var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 9 };
             var icon = new GlideIconView { Kind = location.Icon, Width = 16, Height = 16, StrokeWidth = 1.5, VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center };
             icon.Bind(GlideIconView.IconBrushProperty, icon.GetResourceObservable("BrushText"));
-            var text = new TextBlock { Text = location.Name, FontSize = 12.5, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center };
+            var text = new SafeTextBlock { Text = location.Name, FontSize = 12.5, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center };
             text.Bind(TextBlock.ForegroundProperty, text.GetResourceObservable("BrushText"));
             row.Children.Add(icon);
             row.Children.Add(text);

@@ -173,12 +173,15 @@ public partial class MainWindow
         var target = FrameMemoryBudget.ShrinkTarget(bitmap.PixelSize.Width, bitmap.PixelSize.Height, boxWidth, boxHeight);
         if (target.Width <= 0) return;
         _warmShrinksPending++;
-        _loader.AddLease(bitmap); // alive while it is read; released below
+        var loader = _loader;
+        loader.AddLease(bitmap);            // alive until the swap below has run
+        loader.BeginBackgroundRead(bitmap); // and never disposed under the copy, also when this window closes meanwhile
         _ = Task.Run(() =>
         {
             Bitmap? scaled = null;
             try { scaled = FrameDownscaler.TryAreaDownscale(bitmap, new Avalonia.PixelSize(target.Width, target.Height), maxWorkers: 1); }
             catch { /* best effort: the tab keeps its full frame */ }
+            finally { loader.EndBackgroundRead(bitmap); }
             Dispatcher.UIThread.Post(() =>
             {
                 try

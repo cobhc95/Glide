@@ -166,8 +166,15 @@ public static class SettingsStore
     public static FirstFramePolicy LoadFirstFramePolicy()
     {
         var defaults = DefaultFirstFramePolicy;
-        var settingsPath = GetSettingsPath();
-        if (!File.Exists(settingsPath)) return defaults;
+        // 5.2.9: runs in Program.Main before Avalonia, outside any other handler: a settings folder that cannot be created or
+        // reached (GLIDE_SETTINGS_DIRECTORY on a missing drive, no rights) means the defaults, never a failed start.
+        string settingsPath;
+        try
+        {
+            settingsPath = GetSettingsPath();
+            if (!File.Exists(settingsPath)) return defaults;
+        }
+        catch { return defaults; }
 
         try
         {
@@ -498,18 +505,54 @@ public static class SettingsStore
 
     public static GlideSettingsState Load()
     {
+        string? path = null;
         try
         {
-            var path = GetSettingsPath();
+            path = GetSettingsPath();
             if (!File.Exists(path)) return new GlideSettingsState();
             var loaded = MigrateFromJson(File.ReadAllText(path), isSettingsFile: true);
             SaveLaunchPolicyCache();
             return loaded;
         }
-        catch
+        catch (Exception ex)
         {
+            // 5.2.9: the defaults are used for this session and the next save writes them over the file, so the unreadable file is
+            // kept first (glide.settings.json.unreadable-<UTC time>) and the failure goes to crash.log.
+            KeepUnreadableSettingsFile(path);
+            Glide.App.Services.RecoveredErrorLog.Note("settings_unreadable", ex);
             return new GlideSettingsState();
         }
+    }
+
+    /// <summary>Copies of unreadable settings files kept next to the settings file (the oldest beyond this are deleted).</summary>
+    internal const int MaxUnreadableCopies = 3;
+    internal const string UnreadableCopyMarker = ".unreadable-";
+
+    /// <summary>
+    /// 5.2.9: copies a settings file that could not be loaded to <c>glide.settings.json.unreadable-yyyyMMdd-HHmmss</c> (UTC) before the
+    /// defaults replace it, and keeps only the newest <see cref="MaxUnreadableCopies"/> such copies. Returns the copy, or null. Never throws.
+    /// </summary>
+    internal static string? KeepUnreadableSettingsFile(string? path)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+            var directory = Path.GetDirectoryName(path);
+            if (string.IsNullOrEmpty(directory)) return null;
+            var prefix = Path.GetFileName(path) + UnreadableCopyMarker;
+            var copy = Path.Combine(directory, prefix + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture));
+            File.Copy(path, copy, overwrite: true);
+            // The names sort by time: keep the newest few.
+            foreach (var stale in Directory.EnumerateFiles(directory, prefix + "*")
+                         .OrderByDescending(f => Path.GetFileName(f), StringComparer.Ordinal)
+                         .Skip(MaxUnreadableCopies)
+                         .ToArray())
+            {
+                try { File.Delete(stale); } catch { /* removed next time */ }
+            }
+            return copy;
+        }
+        catch { return null; }
     }
 
     /// <summary>
@@ -706,11 +749,18 @@ public static class SettingsStore
             loaded.SelectionBufferWindowedPercent = Math.Clamp(loaded.SelectionBufferWindowedPercent, 0, 100);
             loaded.SelectionBufferMaximizedPercent = Math.Clamp(loaded.SelectionBufferMaximizedPercent, 0, 100);
             loaded.Hotkeys ??= HotkeyCatalog.CreateDefaultMap();
+            // 5.2.9: a hand-edited or damaged file can hold null where a list is expected ("Hotkeys": { "view.fit": null } or a null
+            // key in a list). A null row is treated as missing (it gets its defaults below) and null keys are dropped, instead of the
+            // whole file failing to load (and the defaults then replacing it on the next save).
+            DropNullHotkeyEntries(loaded.Hotkeys);
             // Rows added by a later version (5.0.0: Back / Forward) get their defaults, except a key the saved map already
             // gives to another action: the user's binding is respected, never silently taken away.
             var skippedDefaults = HotkeyDefaultMigrations.AddMissingRows(loaded.Hotkeys);
             if (isSettingsFile) LastSkippedHotkeyDefaults = skippedDefaults;
             loaded.Gestures ??= GestureCatalog.CreateDefaultMap();
+            DropNullValues(loaded.Gestures); // 5.2.9: a null binding gets its slot's default below
+            loaded.OverlayWindowPlacements ??= new(StringComparer.OrdinalIgnoreCase);
+            DropNullValues(loaded.OverlayWindowPlacements);
             // Schema 7 (4.8.0) folds the separate mouse toggles into explicit gesture bindings once,
             // so every user keeps exactly the behaviour they had (see GestureLegacyMigration).
             MigrateLegacyMouseToggles(loaded, sourceSchema);
@@ -726,7 +776,7 @@ public static class SettingsStore
             loaded.NormalizeUpdateState();
             loaded.TitleBarButtons = loaded.TitleBarButtons is null
                 ? TitleBarButtonCatalog.DefaultButtonIds.ToList()
-                : TitleBarButtonCatalog.Normalize(loaded.TitleBarButtons).ToList();
+                : TitleBarButtonCatalog.Normalize(loaded.TitleBarButtons.Where(id => !string.IsNullOrWhiteSpace(id))).ToList(); // 5.2.9: a null id is dropped
             // Customizable-chrome migration: Settings was accidentally omitted from the first
             // four-button default. Upgrade only that exact untouched historical default so existing
             // custom title-bar layouts (including users who intentionally remove Settings) remain authoritative.
@@ -929,6 +979,21 @@ public static class SettingsStore
 
     private static bool IsMouseShortcut(string shortcut) =>
         shortcut.Contains("Mouse", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>5.2.9: removes the entries whose value is null (a damaged or hand-edited settings file).</summary>
+    internal static void DropNullValues<TValue>(IDictionary<string, TValue> map) where TValue : class
+    {
+        foreach (var key in map.Where(kv => kv.Value is null).Select(kv => kv.Key).ToList())
+            map.Remove(key);
+    }
+
+    /// <summary>5.2.9: a null hotkey row is removed (it gets its defaults like a missing row); null keys in a row are dropped.</summary>
+    internal static void DropNullHotkeyEntries(Dictionary<string, List<string>> hotkeys)
+    {
+        DropNullValues(hotkeys);
+        foreach (var shortcuts in hotkeys.Values)
+            shortcuts.RemoveAll(shortcut => shortcut is null);
+    }
 
     public static GlideSettingsState MergeHydratedPreservingEdits(
         GlideSettingsState baseline,

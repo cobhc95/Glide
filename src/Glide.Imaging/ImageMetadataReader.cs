@@ -15,7 +15,7 @@ public sealed record ImageMetadata(
     public bool HasExif => Make is not null || Model is not null || Captured is not null || ExposureSeconds is not null || Aperture is not null || Iso is not null || FocalLengthMm is not null || Orientation is not null;
     public string ToDisplayText() => string.Join("\n", new[] {
         Make is null ? null : $"Camera: {Make}{(Model is null ? "" : " " + Model)}",
-        Captured is null ? null : $"Captured: {Captured:yyyy-MM-dd HH:mm:ss}",
+        Captured is null ? null : "Captured: " + Glide.Core.SafeDateFormat.Format(Captured.Value, "yyyy-MM-dd HH:mm:ss"),
         ExposureSeconds is null ? null : $"Exposure: {ExposureSeconds:g4}s",
         Aperture is null ? null : $"Aperture: f/{Aperture:g4}", Iso is null ? null : $"ISO: {Iso}",
         FocalLengthMm is null ? null : $"Focal length: {FocalLengthMm:g4} mm", Orientation is null ? null : $"Orientation: {Orientation}",
@@ -112,7 +112,8 @@ public static class ImageMetadataReader
                 else
                 {
                     var skipped = 0;
-                    Span<byte> skipBuf = stackalloc byte[Math.Min(4096, payloadLen)];
+                    // Heap, not stackalloc: this runs once per JPEG segment and stack memory is only freed on return.
+                    var skipBuf = new byte[Math.Min(4096, payloadLen)].AsSpan();
                     while (skipped < payloadLen)
                     {
                         var toRead = Math.Min(skipBuf.Length, payloadLen - skipped);

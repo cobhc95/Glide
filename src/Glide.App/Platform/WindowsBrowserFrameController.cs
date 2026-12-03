@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Threading;
+using Glide.App.Services;
 using Glide.Diagnostics.Runtime;
 
 namespace Glide.App.Platform;
@@ -442,7 +443,7 @@ internal sealed class WindowsBrowserFrameController : IDisposable
                 // PointerPressed, which is perceived as a left click becoming a right click.
                 _pressedHit = HtClient;
                 ClearVisualState();
-                Dispatcher.UIThread.Post(() => _nativeResizeEnded?.Invoke(), DispatcherPriority.Input);
+                Dispatcher.UIThread.Post(() => RunGuarded(() => _nativeResizeEnded?.Invoke(), "resize_ended"), DispatcherPriority.Input);
                 break;
             case WmNcHitTest:
             {
@@ -550,12 +551,25 @@ internal sealed class WindowsBrowserFrameController : IDisposable
         // be transitional when WM_DISPLAYCHANGE arrives. Resync now and again once it has settled.
         foreach (var delayMs in new[] { 0, 300, 1200 })
         {
-            DispatcherTimer.RunOnce(() =>
+            DispatcherTimer.RunOnce(() => RunGuarded(() =>
             {
                 if (_disposed) return;
                 InvalidateAvaloniaScreenCache();
                 RefitMaximizedToLiveWorkArea();
-            }, TimeSpan.FromMilliseconds(Math.Max(1, delayMs)));
+            }, "work_area_resync"), TimeSpan.FromMilliseconds(Math.Max(1, delayMs)));
+        }
+    }
+
+    /// <summary>
+    /// 5.2.9: runs a callback posted from the window procedure. A failure is noted in crash.log and dropped; it must not
+    /// end Glide.
+    /// </summary>
+    private static void RunGuarded(Action action, string name)
+    {
+        try { action(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            RecoveredErrorLog.Note("window_frame_callback_failed", ex, name);
         }
     }
 
@@ -679,7 +693,8 @@ internal sealed class WindowsBrowserFrameController : IDisposable
         if (action is not null)
         {
             LiveDiagnosticTrace.Write("win32", "caption_action_dispatch", new { hit });
-            Dispatcher.UIThread.Post(action);
+            Action run = action;
+            Dispatcher.UIThread.Post(() => RunGuarded(run, "caption_action"));
             return;
         }
 

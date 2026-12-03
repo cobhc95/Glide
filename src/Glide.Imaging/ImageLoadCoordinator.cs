@@ -100,7 +100,9 @@ public sealed class ImageLoadCoordinator : IDisposable
     private readonly LinkedList<string> _compressedLru = new();
     private readonly Dictionary<string, PreparedEntry> _prepared = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<string> _preparedLru = new();
-    private readonly SemaphoreSlim _foregroundGate = new(ImagePerformanceGovernor.Current.ForegroundDecodeLanes, ImagePerformanceGovernor.Current.ForegroundDecodeLanes);
+    // 5.2.9 (issue #7): a slot whose request was cancelled or superseded is handed to a newer request after a short wait
+    // (see ForegroundDecodeGate), so one slow picture the user already left no longer blocks every later one.
+    private readonly ForegroundDecodeGate _foregroundGate = new(ImagePerformanceGovernor.Current.ForegroundDecodeLanes);
     private readonly SemaphoreSlim _refinementGate = new(1, 1);
     private readonly SemaphoreSlim _speculativeGate = new(ImagePerformanceGovernor.SpeculativeDecodeLanes, ImagePerformanceGovernor.SpeculativeDecodeLanes);
     /// <summary>At most 2 speculative FULL-size decodes at once (each is 100 MB+ of native memory in flight); fit-size decodes keep the wider gate. Foreground decodes never wait on it.</summary>
@@ -131,9 +133,29 @@ public sealed class ImageLoadCoordinator : IDisposable
     // ReleaseBitmap, after the caller's presentation fence. Guarded by _cacheGate.
     private readonly Dictionary<Bitmap, int> _leases = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<Bitmap> _retired = new(ReferenceEqualityComparer.Instance);
+    // Bitmaps a background task is reading right now (BeginBackgroundRead), and those whose dispose waits for that
+    // read to end. A read lease alone is not enough: Dispose drops every lease when the window closes, and freeing
+    // pixels under a running copy is an access violation no catch can stop. Guarded by _cacheGate.
+    private readonly Dictionary<Bitmap, int> _backgroundReads = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<Bitmap> _disposeAfterRead = new(ReferenceEqualityComparer.Instance);
     // Neighbour preparations currently decoding, so a foreground request for the same file joins
     // the in-flight decode instead of duplicating it. Guarded by _cacheGate.
     private readonly Dictionary<string, Task> _inflightPrepares = new(StringComparer.OrdinalIgnoreCase);
+    // 5.2.9 (issue #7): foreground decodes at full size running right now, so a second request for the same file (quality
+    // recovery, rapid-browse settle) waits for that decode instead of taking a second foreground slot. Guarded by _cacheGate.
+    private readonly Dictionary<string, InflightFullDecode> _inflightForegroundFull = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>One running foreground full decode: the file it reads, the requests waiting for it, and its end.</summary>
+    private sealed class InflightFullDecode(FileIdentity identity)
+    {
+        public FileIdentity Identity { get; } = identity;
+        public TaskCompletionSource Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        /// <summary>Requests waiting for this decode. Guarded by _cacheGate.</summary>
+        public int Joiners;
+    }
+
+    /// <summary>Test seam: the foreground decode slots (counts, and a shorter hand-over wait).</summary>
+    internal ForegroundDecodeGate ForegroundGateForTests => _foregroundGate;
 
     /// <summary>Concurrent neighbour decodes per prefetch run (hardware tier: 1 constrained, 2 mainstream, 3-6 high-end).</summary>
     private static int PrefetchDecodeLanes => ImagePerformanceGovernor.SpeculativeDecodeLanes;
@@ -170,8 +192,53 @@ public sealed class ImageLoadCoordinator : IDisposable
             }
             if (IsCachedLocked(bitmap)) return false;
             _retired.Remove(bitmap);
+            if (DeferDisposeWhileReadLocked(bitmap)) return false;
         }
         return DisposeBitmap(bitmap);
+    }
+
+    /// <summary>
+    /// A background task starts reading <paramref name="bitmap"/>'s pixels (a downscale): takes a lease and keeps the
+    /// bitmap from being disposed by anyone, <see cref="Dispose"/> included, until <see cref="EndBackgroundRead"/>.
+    /// </summary>
+    public void BeginBackgroundRead(Bitmap bitmap)
+    {
+        lock (_cacheGate)
+        {
+            LeaseLocked(bitmap);
+            _backgroundReads[bitmap] = _backgroundReads.TryGetValue(bitmap, out var count) ? count + 1 : 1;
+        }
+    }
+
+    /// <summary>Ends <see cref="BeginBackgroundRead"/>: releases its lease, and disposes the bitmap if a dispose waited for the read.</summary>
+    public void EndBackgroundRead(Bitmap bitmap)
+    {
+        var disposeNow = false;
+        lock (_cacheGate)
+        {
+            if (!_backgroundReads.TryGetValue(bitmap, out var count)) return;
+            if (count > 1) _backgroundReads[bitmap] = count - 1;
+            else
+            {
+                _backgroundReads.Remove(bitmap);
+                if (_disposeAfterRead.Remove(bitmap))
+                {
+                    _leases.Remove(bitmap);
+                    _retired.Remove(bitmap);
+                    disposeNow = true;
+                }
+            }
+        }
+        if (disposeNow) DisposeBitmap(bitmap);
+        else ReleaseBitmap(bitmap);
+    }
+
+    /// <summary>True when <paramref name="bitmap"/> is being read in the background: its dispose is left to <see cref="EndBackgroundRead"/>.</summary>
+    private bool DeferDisposeWhileReadLocked(Bitmap bitmap)
+    {
+        if (!_backgroundReads.ContainsKey(bitmap)) return false;
+        _disposeAfterRead.Add(bitmap);
+        return true;
     }
 
     /// <summary>
@@ -236,6 +303,7 @@ public sealed class ImageLoadCoordinator : IDisposable
             _retired.Add(bitmap);
             return;
         }
+        if (DeferDisposeWhileReadLocked(bitmap)) return;
         DisposeBitmap(bitmap);
     }
 
@@ -368,8 +436,14 @@ public sealed class ImageLoadCoordinator : IDisposable
                 {
                     // Full decode without a scaled path: only for a frame of known size within the pixel
                     // cap and the memory guard (the preloader enforces the same rule; this is the backstop).
-                    using var ms = new MemoryStream(preloadedResult.PreloadedBytes, writable: false);
-                    preloadedBitmap = _backend.DecodeFull(ms, path);
+                    // 5.2.9 (issue #7): on a worker thread. The caller is the UI thread, and the preload may hand its bytes
+                    // over synchronously at start-up, so the whole decode used to run there and freeze the window.
+                    var preloadedBytes = preloadedResult.PreloadedBytes;
+                    preloadedBitmap = await Task.Run(() =>
+                    {
+                        using var ms = new MemoryStream(preloadedBytes, writable: false);
+                        return _backend.DecodeFull(ms, path);
+                    }, cancellationToken).ConfigureAwait(false);
                     preloadedResult.IsConsumed = true;
                     route = "startup-memory-preloaded";
                 }
@@ -398,6 +472,19 @@ public sealed class ImageLoadCoordinator : IDisposable
             }
         }
 
+        // 5.2.9 (issue #7): an earlier foreground request is already decoding this exact file at full size (quality recovery
+        // and the rapid-browse settle ask for the picture that is still loading). Wait for that decode instead of taking a
+        // second foreground slot for the same pixels; it caches its frame for this request.
+        if (await JoinForegroundFullDecodeAsync(path, cancellationToken).ConfigureAwait(false) &&
+            TryGetPrepared(path, out var joined, lease: true) && (!requireFull || joined.IsFull || ReleaseLease(joined.Bitmap)))
+        {
+            if (GlidePerformanceTrace.Enabled) GlidePerformanceTrace.Mark("foreground_joined_full_decode", ImageFormatRegistry.GetLongestExtension(path));
+            return new ImageLoadResult(path, joined.Bitmap, System.Diagnostics.Stopwatch.GetElapsedTime(started),
+                CacheHit: true, IsPreview: !joined.IsFull, SourceWidth: joined.Source.Width,
+                SourceHeight: joined.Source.Height, Generation: generation, PreparedFrameHit: true,
+                DecodeRoute: joined.HitRoute);
+        }
+
         // Foreground miss. If a neighbour preparation is already decoding this exact file, join it
         // instead of starting a second decode of the same pixels (the prepared re-check below then
         // hits). Otherwise stop the stale prefetch run from starting more decodes: the current image
@@ -418,7 +505,11 @@ public sealed class ImageLoadCoordinator : IDisposable
 
         return await Task.Run(async () =>
         {
-            await _foregroundGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            // The slot can be handed to a newer request once this one is cancelled or superseded (ForegroundDecodeGate).
+            var slot = await _foregroundGate.EnterAsync(
+                () => cancellationToken.IsCancellationRequested || generation != Volatile.Read(ref _generation),
+                cancellationToken).ConfigureAwait(false);
+            InflightFullDecode? fullDecode = null;
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -527,6 +618,7 @@ public sealed class ImageLoadCoordinator : IDisposable
                     }
                     else
                     {
+                        fullDecode = BeginForegroundFullDecode(path);
                         try
                         {
                             bitmap = await _backend.DecodeFullAsync(stream, path, cancellationToken).ConfigureAwait(false);
@@ -551,7 +643,8 @@ public sealed class ImageLoadCoordinator : IDisposable
                     if (GlidePerformanceTrace.Enabled) GlidePerformanceTrace.Mark("foreground_decode_ready", $"{bitmap.PixelSize.Width}x{bitmap.PixelSize.Height};preview={isPreview}");
                     if (generation != Volatile.Read(ref _generation))
                     {
-                        DisposeBitmap(bitmap);
+                        // A newer request that joined this decode (same file) takes the frame from the cache.
+                        if (!CacheForJoiners(fullDecode, path, bitmap, isPreview, source)) DisposeBitmap(bitmap);
                         return null;
                     }
                     if (!source.IsValid) source = new ImageDimensions(bitmap.PixelSize.Width, bitmap.PixelSize.Height);
@@ -565,8 +658,74 @@ public sealed class ImageLoadCoordinator : IDisposable
                         compressedHit ? "compressed-stream" : "stream");
                 }
             }
-            finally { _foregroundGate.Release(); }
+            finally
+            {
+                EndForegroundFullDecode(path, fullDecode);
+                slot.Dispose();
+            }
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 5.2.9 (issue #7): waits for a foreground full decode of the same file (same length and write time) that is running
+    /// now. True when one was joined and has ended: the caller looks in the cache for its frame. False when none runs.
+    /// </summary>
+    private async Task<bool> JoinForegroundFullDecodeAsync(string path, CancellationToken cancellationToken)
+    {
+        lock (_cacheGate)
+            if (!_inflightForegroundFull.ContainsKey(path)) return false;
+        // Only reached while a decode of this path runs, so the usual case pays no file check here.
+        if (!TryIdentity(path, out var identity)) return false;
+        InflightFullDecode? decode;
+        lock (_cacheGate)
+        {
+            if (!_inflightForegroundFull.TryGetValue(path, out decode) || decode.Identity != identity) return false;
+            decode.Joiners++;
+        }
+        try
+        {
+            if (GlidePerformanceTrace.Enabled) GlidePerformanceTrace.Mark("foreground_join_inflight_full", ImageFormatRegistry.GetLongestExtension(path));
+            await decode.Done.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            lock (_cacheGate) decode.Joiners--;
+        }
+    }
+
+    /// <summary>Registers a foreground full decode of <paramref name="path"/> that others may join; null when the file cannot be read.</summary>
+    private InflightFullDecode? BeginForegroundFullDecode(string path)
+    {
+        if (!TryIdentity(path, out var identity)) return null;
+        var decode = new InflightFullDecode(identity);
+        lock (_cacheGate) _inflightForegroundFull[path] = decode;
+        return decode;
+    }
+
+    /// <summary>Ends <see cref="BeginForegroundFullDecode"/> (after its frame was cached) and wakes the requests that joined it.</summary>
+    private void EndForegroundFullDecode(string path, InflightFullDecode? decode)
+    {
+        if (decode is null) return;
+        lock (_cacheGate)
+        {
+            if (_inflightForegroundFull.TryGetValue(path, out var current) && ReferenceEquals(current, decode))
+                _inflightForegroundFull.Remove(path);
+        }
+        decode.Done.TrySetResult();
+    }
+
+    /// <summary>
+    /// A superseded foreground full decode that a newer request joined: caches the full frame (no lease) so that request
+    /// can show it. False when nobody joined or the cache refused it; the caller then disposes the bitmap as before.
+    /// </summary>
+    private bool CacheForJoiners(InflightFullDecode? decode, string path, Bitmap bitmap, bool isPreview, ImageDimensions source)
+    {
+        if (decode is null || isPreview) return false;
+        lock (_cacheGate)
+            if (decode.Joiners == 0) return false;
+        if (!source.IsValid) source = new ImageDimensions(bitmap.PixelSize.Width, bitmap.PixelSize.Height);
+        return TryAddPrepared(path, bitmap, isFull: true, NormalizeSourceOrientation(source, bitmap));
     }
 
     public async Task<ImageLoadResult?> RefineForegroundAsync(ImageLoadResult firstFrame, CancellationToken cancellationToken = default)
@@ -686,7 +845,7 @@ public sealed class ImageLoadCoordinator : IDisposable
                     firstFrame.SourceWidth, firstFrame.SourceHeight, firstFrame.Generation, false);
             }
         }
-        finally { _refinementGate.Release(); }
+        finally { ReleaseGate(_refinementGate); }
     }
 
     /// <summary>
@@ -947,7 +1106,7 @@ public sealed class ImageLoadCoordinator : IDisposable
                     _inflightPrepares.Remove(path);
             }
             inflight.TrySetResult();
-            _speculativeGate.Release();
+            ReleaseGate(_speculativeGate);
         }
     }
 
@@ -955,7 +1114,17 @@ public sealed class ImageLoadCoordinator : IDisposable
     {
         await _speculativeFullGate.WaitAsync(token).ConfigureAwait(false);
         try { return await _backend.DecodeFullAsync(stream, path, token).ConfigureAwait(false); }
-        finally { _speculativeFullGate.Release(); }
+        finally { ReleaseGate(_speculativeFullGate); }
+    }
+
+    /// <summary>
+    /// Gives a slot back. A decode can outlive the coordinator (the window closed while a native call ran): its late release
+    /// after <see cref="Dispose"/> used to throw ObjectDisposedException out of the task; now it does nothing.
+    /// </summary>
+    private static void ReleaseGate(SemaphoreSlim gate)
+    {
+        try { gate.Release(); }
+        catch (ObjectDisposedException) { /* the coordinator was disposed while this decode ran */ }
     }
 
     public async Task WarmAsync(IEnumerable<string> paths, CancellationToken cancellationToken = default)
@@ -1038,7 +1207,7 @@ public sealed class ImageLoadCoordinator : IDisposable
         }
         catch (OperationCanceledException) { throw; }
         catch { /* cache/prepare failure is non-fatal; the caller decodes without the cache */ }
-        finally { _compressedWarmGate.Release(); }
+        finally { ReleaseGate(_compressedWarmGate); }
     }
 
     private (Stream Stream, bool CacheHit) OpenDecodeStream(string path, bool sequential)
@@ -1454,9 +1623,9 @@ public sealed class ImageLoadCoordinator : IDisposable
             target = Glide.Core.Settings.FrameMemoryBudget.ShrinkTarget(bitmap.PixelSize.Width, bitmap.PixelSize.Height,
                 policy.PrefetchBoxWidth, policy.PrefetchBoxHeight);
             if (target.Width <= 0) return;
-            // Keeps the frame alive while it is read; released below (disposes it if the cache let it go meanwhile).
-            LeaseLocked(bitmap);
         }
+        // Keeps the frame alive while it is read; ended below (disposes it if the cache or Dispose let it go meanwhile).
+        BeginBackgroundRead(bitmap);
         _ = Task.Run(async () =>
         {
             Bitmap? scaled = null;
@@ -1486,7 +1655,7 @@ public sealed class ImageLoadCoordinator : IDisposable
             finally
             {
                 if (scaled is not null) DisposeBitmap(scaled);
-                ReleaseBitmap(bitmap);
+                EndBackgroundRead(bitmap);
             }
         }, CancellationToken.None);
 
@@ -1683,7 +1852,8 @@ public sealed class ImageLoadCoordinator : IDisposable
         Bitmap[] retired;
         lock (_cacheGate)
         {
-            retired = _retired.ToArray();
+            // A frame a background downscale is still reading is disposed by its EndBackgroundRead instead.
+            retired = _retired.Where(bitmap => !DeferDisposeWhileReadLocked(bitmap)).ToArray();
             _retired.Clear();
             _leases.Clear();
         }
@@ -1714,4 +1884,144 @@ public sealed record ImageLoadResult(
     string DecodeRoute = "stream");
 
 public readonly record struct ImageCacheSnapshot(int CompressedItems, long CompressedBytes, int DecodedItems, long DecodedBytes, long Epoch);
+
+/// <summary>
+/// 5.2.9 (issue #7, "froze on one picture"): the foreground decode slots. A decode ends in a native call that the cancel
+/// token cannot stop, so a slow picture the user had already left kept its slot, and every newer picture waited behind it.
+/// A request that has waited <see cref="AbandonAfter"/> for a slot takes over the slot of a holder that is cancelled or
+/// superseded. That decode keeps running (its result is thrown away) and its own late release does nothing. At most
+/// <see cref="MaxAbandoned"/> such decodes run at once, so threads and memory cannot pile up. A slow decode the user is
+/// still waiting for is never touched. Every slot is given back exactly once, and a release after <see cref="Dispose"/>
+/// does nothing.
+/// </summary>
+internal sealed class ForegroundDecodeGate : IDisposable
+{
+    internal static readonly TimeSpan DefaultAbandonAfter = TimeSpan.FromSeconds(2);
+    internal const int DefaultMaxAbandoned = 2;
+
+    private readonly SemaphoreSlim _slots;
+    private readonly object _sync = new();
+    private readonly List<Lease> _holders = new();
+    private int _abandonedRunning;
+    private bool _disposed;
+
+    public ForegroundDecodeGate(int slots, int maxAbandoned = DefaultMaxAbandoned)
+    {
+        Slots = Math.Max(1, slots);
+        MaxAbandoned = Math.Max(0, maxAbandoned);
+        _slots = new SemaphoreSlim(Slots, Slots);
+    }
+
+    /// <summary>Number of slots (foreground decode lanes).</summary>
+    public int Slots { get; }
+
+    /// <summary>Most decodes that may still run after their slot was taken over.</summary>
+    public int MaxAbandoned { get; }
+
+    /// <summary>How long a request waits before it takes over the slot of a cancelled or superseded holder (tests shorten it).</summary>
+    public TimeSpan AbandonAfter { get; set; } = DefaultAbandonAfter;
+
+    /// <summary>Free slots right now (tests, diagnostics).</summary>
+    public int AvailableSlots { get { lock (_sync) return _disposed ? 0 : _slots.CurrentCount; } }
+
+    /// <summary>Decodes whose slot was taken over and that are still running (tests, diagnostics).</summary>
+    public int AbandonedRunning { get { lock (_sync) return _abandonedRunning; } }
+
+    /// <summary>
+    /// Waits for a slot. <paramref name="isStale"/> tells whether the caller's request was cancelled or superseded; it is
+    /// asked only while another request waits for this slot.
+    /// </summary>
+    public async Task<Lease> EnterAsync(Func<bool> isStale, CancellationToken cancellationToken)
+    {
+        while (!await _slots.WaitAsync(AbandonAfter, cancellationToken).ConfigureAwait(false))
+            TryAbandonStaleHolder();
+        var lease = new Lease(this, isStale);
+        lock (_sync)
+        {
+            if (!_disposed) _holders.Add(lease);
+        }
+        return lease;
+    }
+
+    /// <summary>Hands the slot of one cancelled or superseded holder to the waiting requests (within the cap).</summary>
+    private void TryAbandonStaleHolder()
+    {
+        lock (_sync)
+        {
+            if (_disposed || _abandonedRunning >= MaxAbandoned) return;
+            for (var i = 0; i < _holders.Count; i++)
+            {
+                var holder = _holders[i];
+                if (holder.State != Lease.Holding || !holder.IsStale()) continue;
+                holder.State = Lease.Abandoned;
+                _holders.RemoveAt(i);
+                _abandonedRunning++;
+                _slots.Release();
+                if (GlidePerformanceTrace.Enabled) GlidePerformanceTrace.Mark("foreground_slot_taken_over", $"abandoned={_abandonedRunning}");
+                return;
+            }
+        }
+    }
+
+    /// <summary>The holder's decode ended: give its slot back, unless it was already taken over.</summary>
+    private void Return(Lease lease)
+    {
+        lock (_sync)
+        {
+            switch (lease.State)
+            {
+                case Lease.Released:
+                    return;
+                case Lease.Abandoned:
+                    lease.State = Lease.Released;
+                    _abandonedRunning--;
+                    return;
+                default:
+                    lease.State = Lease.Released;
+                    _holders.Remove(lease);
+                    if (!_disposed) _slots.Release();
+                    return;
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_sync)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _holders.Clear();
+        }
+        _slots.Dispose();
+    }
+
+    /// <summary>One held slot. Dispose gives it back (once; later calls do nothing).</summary>
+    internal sealed class Lease : IDisposable
+    {
+        internal const int Holding = 0;
+        internal const int Abandoned = 1;
+        internal const int Released = 2;
+
+        private readonly ForegroundDecodeGate _gate;
+        private readonly Func<bool> _isStale;
+
+        internal Lease(ForegroundDecodeGate gate, Func<bool> isStale)
+        {
+            _gate = gate;
+            _isStale = isStale;
+        }
+
+        /// <summary>Holding, Abandoned or Released. Guarded by the gate's lock.</summary>
+        internal int State { get; set; } = Holding;
+
+        internal bool IsStale()
+        {
+            try { return _isStale(); }
+            catch { return false; }
+        }
+
+        public void Dispose() => _gate.Return(this);
+    }
+}
 

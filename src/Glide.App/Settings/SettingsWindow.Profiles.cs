@@ -57,11 +57,20 @@ public partial class SettingsWindow
 
     private async void AddProfileClicked(object? sender, RoutedEventArgs e)
     {
-        var name = await PromptProfileNameAsync();
-        if (string.IsNullOrWhiteSpace(name)) return;
-        ProfileStore.Add(name, ReadControls());
-        BuildProfileRows();
-        DirtyText.Text = $"Created profile ‘{name.Trim()}’.";
+        // 5.2.9: an async void handler must not let a failure escape (a profile store it cannot write, a dialog that failed).
+        try
+        {
+            var name = await PromptProfileNameAsync();
+            if (string.IsNullOrWhiteSpace(name)) return;
+            ProfileStore.Add(name, ReadControls());
+            BuildProfileRows();
+            DirtyText.Text = $"Created profile ‘{name.Trim()}’.";
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            RecoveredErrorLog.Note("settings_profile_failed", ex);
+            DirtyText.Text = $"Profile creation failed: {ex.Message}";
+        }
     }
 
     private async Task<string?> PromptProfileNameAsync()
@@ -100,6 +109,20 @@ public partial class SettingsWindow
     }
 
     private async void SaveProfileClicked(object? sender, RoutedEventArgs e)
+    {
+        // 5.2.9: an async void handler must not let a failure escape (the profile store, the save picker).
+        try
+        {
+            await SaveProfileAsync(sender);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            RecoveredErrorLog.Note("settings_profile_failed", ex);
+            DirtyText.Text = $"Profile save failed: {ex.Message}";
+        }
+    }
+
+    private async Task SaveProfileAsync(object? sender)
     {
         if (sender is not Button { Tag: Guid id }) return;
         var profile = ProfileStore.ListProfiles().FirstOrDefault(p => p.Id == id);

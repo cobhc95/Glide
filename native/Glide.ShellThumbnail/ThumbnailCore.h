@@ -8,6 +8,21 @@ struct IStream;
 
 namespace glide::thumb
 {
+    /// COM server lifetime (GlideThumbnailProvider.cpp, DllCanUnloadNow): every COM object this DLL hands
+    /// out holds one module count while it exists.
+    void ModuleAddRef();
+    void ModuleRelease();
+
+    /// Declare as the FIRST data member of a COM object: members are destroyed in reverse order, so the
+    /// count drops only after every other member (and the destructor body) has finished.
+    struct ModuleReference
+    {
+        ModuleReference() { ModuleAddRef(); }
+        ~ModuleReference() { ModuleRelease(); }
+        ModuleReference(const ModuleReference&) = delete;
+        ModuleReference& operator=(const ModuleReference&) = delete;
+    };
+
     /// A decoded image in BGRA, stride = width * 4. `premultiplied` says whether the colour channels
     /// are already multiplied by alpha (WIC/libwebp paths) or straight (compact decoders).
     struct Image

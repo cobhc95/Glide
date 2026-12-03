@@ -611,6 +611,9 @@ namespace glide::thumb
                 if (loaded_[block]) return true;
                 if (failed_) return false;
                 const std::size_t offset = block * BlockSize;
+                // An earlier short read can have shrunk size_ below this block: nothing to load here
+                // (without this, size_ - offset wraps and the read below runs past the buffer).
+                if (offset >= size_) return false;
                 const std::size_t wanted = std::min(BlockSize, size_ - offset);
                 LARGE_INTEGER seek{};
                 seek.QuadPart = static_cast<LONGLONG>(offset);
@@ -634,6 +637,7 @@ namespace glide::thumb
                 return got > 0;
             }
 
+            ModuleReference moduleReference_; // first member: destroyed last (DllCanUnloadNow)
             long references_ = 1;
             IStream* source_ = nullptr;
             std::size_t size_ = 0;
@@ -2714,14 +2718,65 @@ namespace glide::thumb
         }
     } // namespace
 
+    namespace
+    {
+        // Faults the host-decode boundary turns into a failed decode (same list as CodecProviders.cpp).
+        int HostDecodeSehFilter(DWORD code)
+        {
+            switch (code)
+            {
+            case EXCEPTION_ACCESS_VIOLATION:
+            case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
+            case EXCEPTION_DATATYPE_MISALIGNMENT:
+            case EXCEPTION_IN_PAGE_ERROR:
+            case EXCEPTION_INT_DIVIDE_BY_ZERO:
+            case EXCEPTION_INT_OVERFLOW:
+            case EXCEPTION_ILLEGAL_INSTRUCTION:
+            case EXCEPTION_PRIV_INSTRUCTION:
+            case 0xE06D7363: // C++ exception (the body catches these itself; belt and braces)
+                return EXCEPTION_EXECUTE_HANDLER;
+            default:
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+        }
+
+        int DecodeEncodedForHostBody(const std::uint8_t* data, std::size_t size, std::uint32_t maxLongestSide,
+                                     int probeOnly, HostImage* out);
+    } // namespace
+
+    // Called from managed (NativeAOT) code in glidemanaged.dll: a fault must not unwind through its frames
+    // (the runtime would FailFast the thumbnail host), so it ends here as a failed decode. No C++ objects
+    // with destructors in this function, as __try requires.
     int __cdecl DecodeEncodedForHost(const std::uint8_t* data, std::size_t size, std::uint32_t maxLongestSide,
                                      int probeOnly, HostImage* out)
     {
         if (!out) return 0;
-        *out = HostImage{};
-        if (!data || size == 0 || size > MaxSourceBytes || size > std::numeric_limits<DWORD>::max()) return 0;
         // glidemanaged.dll may call back from one of its worker threads; make sure COM is usable there.
         const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        int status = 0;
+        __try
+        {
+            status = DecodeEncodedForHostBody(data, size, maxLongestSide, probeOnly, out);
+        }
+        __except (HostDecodeSehFilter(GetExceptionCode()))
+        {
+            // Pixels may be half written or the heap damaged: leak the buffer rather than free it.
+            out->width = out->height = out->orientation = out->reserved = 0;
+            out->data = nullptr;
+            out->size = 0;
+            status = 0;
+        }
+        if (SUCCEEDED(initialized)) CoUninitialize();
+        return status;
+    }
+
+    namespace
+    {
+    int DecodeEncodedForHostBody(const std::uint8_t* data, std::size_t size, std::uint32_t maxLongestSide,
+                                 int probeOnly, HostImage* out)
+    {
+        *out = HostImage{};
+        if (!data || size == 0 || size > MaxSourceBytes || size > std::numeric_limits<DWORD>::max()) return 0;
         int status = 0;
         try
         {
@@ -2795,9 +2850,9 @@ namespace glide::thumb
             *out = HostImage{};
             status = 0;
         }
-        if (SUCCEEDED(initialized)) CoUninitialize();
         return status;
     }
+    } // namespace
 
     void __cdecl FreeEncodedForHost(void* data)
     {

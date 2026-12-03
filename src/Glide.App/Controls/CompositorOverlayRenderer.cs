@@ -4,6 +4,7 @@ using Avalonia.Media.Immutable;
 using Avalonia.Media.Imaging;
 using Avalonia.Rendering.Composition;
 using Avalonia.Threading;
+using Glide.App.Services;
 
 namespace Glide.App.Controls;
 
@@ -100,9 +101,23 @@ internal sealed class CompositorOverlayVisualHandler : CompositionCustomVisualHa
     private IReadOnlyDictionary<Guid, OverlayCompositionMotion> _latestMotion = new Dictionary<Guid, OverlayCompositionMotion>();
     private int _positionPostPending;
 
+    // 5.2.9: this handler runs on the render thread. An exception there ends Glide, so every entry point catches anything but
+    // OutOfMemoryException and notes it in crash.log (RenderGuard; the log keeps only the first few of a kind).
     public override void OnMessage(object message)
     {
         if (message is not OverlayRenderSnapshot snapshot) return;
+        try
+        {
+            ApplySnapshot(snapshot);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            RenderGuard.Note(ex, "CompositorOverlayVisualHandler.OnMessage");
+        }
+    }
+
+    private void ApplySnapshot(OverlayRenderSnapshot snapshot)
+    {
         var previouslyRunning = _hasRunningItem;
         _positionSink = snapshot.PositionSink;
         _accentColor = snapshot.AccentColor;
@@ -167,7 +182,19 @@ internal sealed class CompositorOverlayVisualHandler : CompositionCustomVisualHa
     public override void OnAnimationFrameUpdate()
     {
         if (!_hasRunningItem) return;
+        try
+        {
+            AdvanceAnimationFrame();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Motion stops until the next snapshot from the UI thread starts it again.
+            RenderGuard.Note(ex, "CompositorOverlayVisualHandler.OnAnimationFrameUpdate");
+        }
+    }
 
+    private void AdvanceAnimationFrame()
+    {
         var now = CompositionNow;
         var delta = _lastCompositionTime.HasValue
             ? Math.Clamp((now - _lastCompositionTime.Value).TotalSeconds, 0, 0.25)
@@ -217,14 +244,22 @@ internal sealed class CompositorOverlayVisualHandler : CompositionCustomVisualHa
         _ = CompositionNow;
         foreach (var item in _orderedItems)
         {
-            var destination = new Rect(item.X, item.Y, item.Width, item.Height);
-            using (drawingContext.PushOpacity(item.Opacity, destination))
+            try
             {
-                try { drawingContext.DrawBitmap(item.Bitmap, item.SourceRect, destination); }
-                catch (ObjectDisposedException) { /* The manager owns lifetime; never dispose here. */ }
+                var destination = new Rect(item.X, item.Y, item.Width, item.Height);
+                using (drawingContext.PushOpacity(item.Opacity, destination))
+                {
+                    try { drawingContext.DrawBitmap(item.Bitmap, item.SourceRect, destination); }
+                    catch (ObjectDisposedException) { /* The manager owns lifetime; never dispose here. */ }
+                }
+                if ((item.Chrome & OverlayChromeSelection.Controls) != 0)
+                    DrawChrome(drawingContext, item, _accentColor, (item.Chrome & OverlayChromeSelection.Active) != 0);
             }
-            if ((item.Chrome & OverlayChromeSelection.Controls) != 0)
-                DrawChrome(drawingContext, item, _accentColor, (item.Chrome & OverlayChromeSelection.Active) != 0);
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // Skip this overlay for this frame; the others are still drawn. The opacity scope unwinds through here.
+                RenderGuard.Note(ex, "CompositorOverlayVisualHandler.OnRender");
+            }
         }
     }
 
@@ -321,8 +356,15 @@ internal sealed class CompositorOverlayVisualHandler : CompositionCustomVisualHa
         var rect = new Rect(item.X, item.Y, item.Width, item.Height);
         var isVideo = item.Video is not null;
         // Frame and glow only while the overlay is active (hover or interaction).
-        var spec = OverlayFrameGeometry.BuildSpec(rect, Math.Clamp(item.Opacity, .1, 1.0), glow: showGlow, video: isVideo, showFrame: showGlow);
-        OverlayFrameChromePainter.Draw(context, spec, accentColor);
-        if (item.Video is { } video) OverlayVideoChromePainter.Draw(context, rect, video, accentColor);
+        try
+        {
+            var spec = OverlayFrameGeometry.BuildSpec(rect, Math.Clamp(item.Opacity, .1, 1.0), glow: showGlow, video: isVideo, showFrame: showGlow);
+            OverlayFrameChromePainter.Draw(context, spec, accentColor);
+            if (item.Video is { } video) OverlayVideoChromePainter.Draw(context, rect, video, accentColor);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            RenderGuard.Note(ex, "CompositorOverlayVisualHandler.DrawChrome");
+        }
     }
 }

@@ -180,8 +180,9 @@ public partial class MainWindow
         try
         {
             var info = new FileInfo(path);
-            created = $"\nCreated: {info.CreationTime:g}";
-            modified = $"\nModified: {info.LastWriteTime:g}";
+            // 5.2.9: SafeDateFormat, so a date the calendar cannot show (Um Al-Qura, 1601-01-01) does not blank both lines.
+            created = $"\nCreated: {SafeDateFormat.Format(info.CreationTime, "g")}";
+            modified = $"\nModified: {SafeDateFormat.Format(info.LastWriteTime, "g")}";
         }
         catch { /* timestamps are optional in the info text */ }
         var metadata = (_currentMetadata.HasExif || _currentMetadata.FrameCount is not null) ? "\n" + _currentMetadata.ToDisplayText() : "";

@@ -479,7 +479,11 @@ public partial class MainWindow
             _currentDecodeRoute = result.DecodeRoute;
             _currentFrameIsPreview = result.IsPreview;
             if (!result.IsPreview) CancelPreviewQualityRecovery();
-            try { _currentFileSize = new FileInfo(path).Length; } catch { _currentFileSize = 0; }
+            NoteFullLoadOutcome(path, forceFull, result.IsPreview);
+            // 5.2.9 (issue #7): the file size is read in the background. On a stalled network share this check held the
+            // window until the network timeout. A new picture shows no size until it arrives; the same picture keeps it.
+            if (imageChanged) _currentFileSize = 0;
+            _ = LoadCurrentFileSizeAsync(path, request);
 
             var metadataToken = _metadataCts.Token;
             if (!rapidPreviewOnly && IsRequestCurrent(request, requirePresented: true))
@@ -645,11 +649,21 @@ public partial class MainWindow
 
                 _ = Task.Run(async () =>
                 {
+                    var rendered = false;
+                    try { rendered = await fence.ConfigureAwait(false); }
+                    catch { /* a cancelled or failed fence counts as not rendered */ }
                     try
                     {
-                        var rendered = await fence.ConfigureAwait(false);
                         _diagnostics.Write("render", "refinement_fence", new
                         { request = request.ImageRequestId, path = firstFrame.Path, rendered, mode = "full_after_bounded" });
+                    }
+                    catch { /* diagnostic write after the refine step; must not disturb navigation */ }
+
+                    // 5.2.9 (issue #7): the request check reads ImageView.IsVisible, which throws off the UI thread. It ran
+                    // here, the empty catch hid the exception, and the sharp frame was never promoted nor the detached
+                    // frame released. The whole decision now runs on the UI thread.
+                    Dispatcher.UIThread.Post(() =>
+                    {
                         if (!rendered || !IsRequestCurrent(request, requirePresented: true))
                         {
                             // Superseded: the next presentation retires the attached full frame, but the
@@ -657,34 +671,24 @@ public partial class MainWindow
                             ReleaseDetachedAfterSupersede(detachedPreview, retiredInteraction, full.Bitmap);
                             return;
                         }
+                        var fullPromoted = _loader.PromoteRefinement(firstFrame, full);
+                        if (retiredInteraction is not null && !ReferenceEquals(retiredInteraction, detachedPreview) &&
+                            !ReferenceEquals(retiredInteraction, full.Bitmap))
+                            RetirePresentedBitmap(retiredInteraction);
 
-                        Dispatcher.UIThread.Post(() =>
-                        {
-                            if (!IsRequestCurrent(request, requirePresented: true))
-                            {
-                                ReleaseDetachedAfterSupersede(detachedPreview, retiredInteraction, full.Bitmap);
-                                return;
-                            }
-                            var fullPromoted = _loader.PromoteRefinement(firstFrame, full);
-                            if (retiredInteraction is not null && !ReferenceEquals(retiredInteraction, detachedPreview) &&
-                                !ReferenceEquals(retiredInteraction, full.Bitmap))
-                                RetirePresentedBitmap(retiredInteraction);
-
-                            _interactionPreviewBitmap = fullPromoted ? null : detachedPreview;
-                            Viewport.SetInteractionBitmap(_interactionPreviewBitmap);
-                            // Promotion replaced the preview in the cache (it was retired, not disposed,
-                            // while leased). Nothing presents it any more: release it deterministically.
-                            if (fullPromoted && detachedPreview is not null && !ReferenceEquals(detachedPreview, full.Bitmap))
-                                RetirePresentedBitmap(detachedPreview);
-                            _currentFrameIsPreview = false;
-                            CancelPreviewQualityRecovery();
-                            UpdateStatusStats();
-                            if (ImageInfoOverlay.IsVisible) UpdateImageInfoOverlayText();
-                            _diagnostics.Write("decode", "foreground_refined_full",
-                                new { path = firstFrame.Path, request = request.ImageRequestId, cacheHit = full.CacheHit, preparedHit = full.PreparedFrameHit, promoted = fullPromoted });
-                        }, DispatcherPriority.Background);
-                    }
-                    catch { /* diagnostic write after the refine step; must not disturb navigation */ }
+                        _interactionPreviewBitmap = fullPromoted ? null : detachedPreview;
+                        Viewport.SetInteractionBitmap(_interactionPreviewBitmap);
+                        // Promotion replaced the preview in the cache (it was retired, not disposed,
+                        // while leased). Nothing presents it any more: release it deterministically.
+                        if (fullPromoted && detachedPreview is not null && !ReferenceEquals(detachedPreview, full.Bitmap))
+                            RetirePresentedBitmap(detachedPreview);
+                        _currentFrameIsPreview = false;
+                        CancelPreviewQualityRecovery();
+                        UpdateStatusStats();
+                        if (ImageInfoOverlay.IsVisible) UpdateImageInfoOverlayText();
+                        _diagnostics.Write("decode", "foreground_refined_full",
+                            new { path = firstFrame.Path, request = request.ImageRequestId, cacheHit = full.CacheHit, preparedHit = full.PreparedFrameHit, promoted = fullPromoted });
+                    }, DispatcherPriority.Background);
                 });
                 return;
             }
@@ -714,44 +718,42 @@ public partial class MainWindow
 
             _ = Task.Run(async () =>
             {
+                var rendered = false;
+                try { rendered = await directFence.ConfigureAwait(false); }
+                catch { /* a cancelled or failed fence counts as not rendered */ }
                 try
                 {
-                    var rendered = await directFence.ConfigureAwait(false);
                     _diagnostics.Write("render", "refinement_fence", new
                     { request = request.ImageRequestId, path = firstFrame.Path, rendered, mode = "direct" });
+                }
+                catch { /* diagnostic write after the refine step; must not disturb navigation */ }
+
+                // 5.2.9 (issue #7): decided on the UI thread, like the full-frame case above (ImageView.IsVisible throws off it).
+                Dispatcher.UIThread.Post(() =>
+                {
                     if (!rendered || !IsRequestCurrent(request, requirePresented: true))
                     {
                         ReleaseDetachedAfterSupersede(oldBitmap, retiredInteractionDirect, refined.Bitmap);
                         return;
                     }
+                    var promoted = _loader.PromoteRefinement(firstFrame, refined);
+                    if (retiredInteractionDirect is not null && !ReferenceEquals(retiredInteractionDirect, oldBitmap) &&
+                        !ReferenceEquals(retiredInteractionDirect, refined.Bitmap))
+                        RetirePresentedBitmap(retiredInteractionDirect);
 
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        if (!IsRequestCurrent(request, requirePresented: true))
-                        {
-                            ReleaseDetachedAfterSupersede(oldBitmap, retiredInteractionDirect, refined.Bitmap);
-                            return;
-                        }
-                        var promoted = _loader.PromoteRefinement(firstFrame, refined);
-                        if (retiredInteractionDirect is not null && !ReferenceEquals(retiredInteractionDirect, oldBitmap) &&
-                            !ReferenceEquals(retiredInteractionDirect, refined.Bitmap))
-                            RetirePresentedBitmap(retiredInteractionDirect);
-
-                        _interactionPreviewBitmap = promoted ? null : oldBitmap;
-                        Viewport.SetInteractionBitmap(_interactionPreviewBitmap);
-                        if (promoted && oldBitmap is not null && !ReferenceEquals(oldBitmap, refined.Bitmap))
-                            RetirePresentedBitmap(oldBitmap);
-                        _currentFrameIsPreview = refined.IsPreview;
-                        if (!refined.IsPreview) CancelPreviewQualityRecovery();
-                        _currentDecodeMs += refined.DecodeTime.TotalMilliseconds;
-                        UpdateStatusStats();
-                        if (ImageInfoOverlay.IsVisible) UpdateImageInfoOverlayText();
-                        _diagnostics.Write("decode", "foreground_refined",
-                            new { path = firstFrame.Path, request = request.ImageRequestId, refineMs = refined.DecodeTime.TotalMilliseconds,
-                                cacheHit = refined.CacheHit, preparedHit = refined.PreparedFrameHit, promoted });
-                    }, DispatcherPriority.Background);
-                }
-                catch { /* diagnostic write after the refine step; must not disturb navigation */ }
+                    _interactionPreviewBitmap = promoted ? null : oldBitmap;
+                    Viewport.SetInteractionBitmap(_interactionPreviewBitmap);
+                    if (promoted && oldBitmap is not null && !ReferenceEquals(oldBitmap, refined.Bitmap))
+                        RetirePresentedBitmap(oldBitmap);
+                    _currentFrameIsPreview = refined.IsPreview;
+                    if (!refined.IsPreview) CancelPreviewQualityRecovery();
+                    _currentDecodeMs += refined.DecodeTime.TotalMilliseconds;
+                    UpdateStatusStats();
+                    if (ImageInfoOverlay.IsVisible) UpdateImageInfoOverlayText();
+                    _diagnostics.Write("decode", "foreground_refined",
+                        new { path = firstFrame.Path, request = request.ImageRequestId, refineMs = refined.DecodeTime.TotalMilliseconds,
+                            cacheHit = refined.CacheHit, preparedHit = refined.PreparedFrameHit, promoted });
+                }, DispatcherPriority.Background);
             });
         }
         catch (OperationCanceledException)
@@ -888,14 +890,16 @@ public partial class MainWindow
         _navigationBoundaryNoticeCts?.Cancel();
         _navigationBoundaryNoticeCts?.Dispose();
         var cts = _navigationBoundaryNoticeCts = new CancellationTokenSource();
+        // Read the token here: the next notice disposes this source, and reading .Token after that throws.
+        var token = cts.Token;
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(1400, cts.Token).ConfigureAwait(false);
+                await Task.Delay(1400, token).ConfigureAwait(false);
                 Dispatcher.UIThread.Post(() =>
                 {
-                    if (cts.IsCancellationRequested) return;
+                    if (token.IsCancellationRequested) return;
                     NavigationBoundaryNotice.IsVisible = false;
                     // The status bar borrowed the boundary message; restore the image info.
                     if (StatusStatsText.Text == message) UpdateStatusStats();
@@ -1244,6 +1248,8 @@ public partial class MainWindow
         var (frame, needed) = PresentedFrameWidths();
         // Undersized, or a staged/reduced preview (fit-sized but not final): both get the full frame now.
         if (!DisplayFrameSufficiency.NeedsRefinement(frame, needed, _currentFrameIsPreview, _currentDecodeRoute)) return;
+        // The full-size load already came back reduced for this picture at this size: asking again only repeats it.
+        if (FullLoadAlreadyFellShort(_presentedPath, needed)) return;
         _diagnostics.Write("decode", "undersized_frame", new { reason, frame, needed, scaling = RenderScaling, preview = _currentFrameIsPreview });
         if (GlidePerformanceTrace.Enabled)
             GlidePerformanceTrace.Mark("undersized_frame", $"reason={reason};frame={frame};needed={needed}");
@@ -1277,7 +1283,8 @@ public partial class MainWindow
                     {
                         if (token.IsCancellationRequested || !StillNeeded() ||
                             !string.Equals(_presentedPath, path, StringComparison.OrdinalIgnoreCase) ||
-                            Volatile.Read(ref _imageRequestId) != requestId) return;
+                            Volatile.Read(ref _imageRequestId) != requestId ||
+                            FullLoadAlreadyFellShort(path, PresentedFrameWidths().Needed)) return;
                         await RunSerializedNavigationAsync(async () =>
                         {
                             if (token.IsCancellationRequested || !StillNeeded() ||
@@ -1307,6 +1314,55 @@ public partial class MainWindow
         _previewQualityRecoveryCts?.Cancel();
         _previewQualityRecoveryCts?.Dispose();
         _previewQualityRecoveryCts = null;
+    }
+
+    // 5.2.9 (issue #7): the picture whose full-size load came back as the reduced frame again (it does not fit the free
+    // memory, or it is over the pixel cap), and the width it was needed at then. The sharpness check asked again right
+    // after every such load, an endless loop of loads. It now waits until the needed width grows or another picture is shown.
+    private string? _fullLoadFellShortPath;
+    private int _fullLoadFellShortNeeded;
+
+    /// <summary>Remembers (or forgets) that the full-size load of <paramref name="path"/> returned a reduced frame. UI thread.</summary>
+    private void NoteFullLoadOutcome(string path, bool forceFull, bool stillPreview)
+    {
+        if (forceFull && stillPreview)
+        {
+            _fullLoadFellShortPath = path;
+            _fullLoadFellShortNeeded = PresentedFrameWidths().Needed;
+            _diagnostics.Write("decode", "full_load_kept_reduced_frame", new { path, needed = _fullLoadFellShortNeeded });
+        }
+        else if (!stillPreview || !string.Equals(_fullLoadFellShortPath, path, StringComparison.OrdinalIgnoreCase))
+        {
+            _fullLoadFellShortPath = null;
+        }
+    }
+
+    /// <summary>True when the full-size load of <paramref name="path"/> already came back reduced for a view that needed at least <paramref name="needed"/> pixels.</summary>
+    private bool FullLoadAlreadyFellShort(string? path, int needed) =>
+        _fullLoadFellShortPath is { } shortPath && string.Equals(shortPath, path, StringComparison.OrdinalIgnoreCase) &&
+        needed <= _fullLoadFellShortNeeded;
+
+    /// <summary>
+    /// 5.2.9 (issue #7): reads the shown file's size on a worker thread (a stalled network share blocked the window here) and
+    /// refreshes the status text when it arrives, unless another picture or tab took over meanwhile.
+    /// </summary>
+    private async Task LoadCurrentFileSizeAsync(string path, ImageRequestContext request)
+    {
+        long size;
+        try
+        {
+            size = await Task.Run(() =>
+            {
+                try { return new FileInfo(path).Length; }
+                catch { return 0L; }
+            });
+        }
+        catch { return; }
+        // Back on the UI thread.
+        if (!IsRequestCurrent(request) || size == _currentFileSize) return;
+        _currentFileSize = size;
+        NotifyViewerStatusChanged();
+        if (ImageInfoOverlay.IsVisible) UpdateImageInfoOverlayText();
     }
 
     private void PublishViewportDemand()

@@ -134,7 +134,7 @@ public sealed class BackupImportWindow : Window
         var parts = new List<string>();
         if (!string.IsNullOrWhiteSpace(manifest.AppVersion)) parts.Add("made with Glide " + Clip(manifest.AppVersion));
         if (DateTime.TryParse(manifest.CreatedUtc, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var created))
-            parts.Add("on " + created.ToLocalTime().ToString("d MMM yyyy, HH:mm", CultureInfo.CurrentCulture));
+            parts.Add("on " + Glide.Core.SafeDateFormat.Format(created.ToLocalTime(), "d MMM yyyy, HH:mm", CultureInfo.CurrentCulture));
         return string.Join(" ", parts);
     }
 

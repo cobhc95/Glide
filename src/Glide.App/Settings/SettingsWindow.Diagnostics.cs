@@ -18,23 +18,45 @@ namespace Glide.App.Settings;
 /// </summary>
 public partial class SettingsWindow
 {
+    // 5.2.9: these async void handlers report a failure in the status line and crash.log instead of letting it escape.
     private async void RunDiagnosticsClicked(object? sender, RoutedEventArgs e)
     {
-        var writer = new StringWriter();
-        Glide.Diagnostics.DiagnosticRunner.SelfTest(writer);
-        var dialog = new Window
+        try
         {
-            Width = 620,
-            Height = 360,
-            Title = "Glide Diagnostics",
-            Icon = Icon,
-            Content = new ScrollViewer { Content = new TextBlock { Text = writer.ToString(), Margin = new Thickness(18), TextWrapping = Avalonia.Media.TextWrapping.Wrap } }
-        };
-        PopupPlacementStore.Track(dialog, "diagnostics-results");
-        await dialog.ShowDialog(this);
+            var writer = new StringWriter();
+            Glide.Diagnostics.DiagnosticRunner.SelfTest(writer);
+            var dialog = new Window
+            {
+                Width = 620,
+                Height = 360,
+                Title = "Glide Diagnostics",
+                Icon = Icon,
+                Content = new ScrollViewer { Content = new TextBlock { Text = writer.ToString(), Margin = new Thickness(18), TextWrapping = Avalonia.Media.TextWrapping.Wrap } }
+            };
+            PopupPlacementStore.Track(dialog, "diagnostics-results");
+            await dialog.ShowDialog(this);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            RecoveredErrorLog.Note("settings_diagnostics_failed", ex);
+            DirtyText.Text = $"Diagnostics failed: {ex.Message}";
+        }
     }
 
     private async void MemoryReportClicked(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await ShowMemoryReportAsync();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            RecoveredErrorLog.Note("settings_memory_report_failed", ex);
+            DirtyText.Text = $"Memory report failed: {ex.Message}";
+        }
+    }
+
+    private async Task ShowMemoryReportAsync()
     {
         var text = Owner is MainWindow main ? main.BuildMemoryReport() : "Memory report is available while the main window is open.";
         var box = new TextBox
@@ -50,8 +72,17 @@ public partial class SettingsWindow
         var copy = new Button { Content = "Copy", Classes = { "secondaryAction" }, MinWidth = 100, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Left };
         copy.Click += async (_, _) =>
         {
-            var clipboard = GetTopLevel(this)?.Clipboard;
-            if (clipboard is not null) await clipboard.SetTextAsync(text);
+            try
+            {
+                var clipboard = GetTopLevel(this)?.Clipboard;
+                if (clipboard is not null) await clipboard.SetTextAsync(text);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // Another program holding the clipboard makes this throw (TimeoutException, COMException).
+                RecoveredErrorLog.Note("clipboard_copy_failed", ex);
+                copy.Content = "Copy failed, try again";
+            }
         };
         var panel = new DockPanel { Margin = new Thickness(18) };
         DockPanel.SetDock(copy, Avalonia.Controls.Dock.Bottom);

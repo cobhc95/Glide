@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using Glide.App.Services;
 
 namespace Glide.App.Controls;
 
@@ -29,6 +30,12 @@ public sealed class GlideIconView : Control
     public override void Render(DrawingContext context)
     {
         base.Render(context);
+        // 5.2.9: a paint failure leaves through the window procedure and ends Glide; skip the icon instead.
+        RenderGuard.Run("GlideIconView.Render", () => DrawIcon(context));
+    }
+
+    private void DrawIcon(DrawingContext context)
+    {
         if (Bounds.Width <= 1 || Bounds.Height <= 1) return;
 
         var brush = IconBrush ?? Brushes.White;

@@ -132,7 +132,10 @@ inline std::uint16_t Be16(const std::uint8_t* p) { return static_cast<std::uint1
 
 thread_local int g_lastJpegThumbnailRoute = 0;
 
+// 5.2.9: a function try block: std::bad_alloc from the block grids (a huge frame) is a plain "not handled here", never an exception
+// that leaves this reader (it is also called from the Explorer thumbnail provider). Nothing allocates after the CoTaskMem pixels.
 bool GlideJpegDcOnly(const std::uint8_t* data, std::size_t size, std::uint8_t** pixelsOut, int* widthOut, int* heightOut)
+try
 {
     if (!data || size < 4 || data[0] != 0xFF || data[1] != 0xD8) return false;
     const std::uint8_t* const end = data + size;
@@ -319,6 +322,8 @@ bool GlideJpegDcOnly(const std::uint8_t* data, std::size_t size, std::uint8_t** 
     // 1/8 picture: libjpeg's output size at scale 1/8 is ceil(width / 8) x ceil(height / 8).
     const int w = (width + 7) / 8, h = (height + 7) / 8;
     if (w <= 0 || h <= 0 || !GlideWithinDecodeCap(static_cast<std::uint64_t>(w), static_cast<std::uint64_t>(h))) return false;
+    // Allocated before the pixels, so a std::bad_alloc here cannot leak them.
+    std::vector<std::uint8_t> yRow(static_cast<std::size_t>(w)), cbRow(static_cast<std::size_t>(w)), crRow(static_cast<std::size_t>(w));
     auto* pixels = static_cast<std::uint8_t*>(CoTaskMemAlloc(static_cast<std::size_t>(w) * h * 4));
     if (!pixels) return false;
     // Sample value of a block = DC * q / 8 + 128, rounded (libjpeg's 1x1 IDCT); one lookup row per component.
@@ -333,7 +338,6 @@ bool GlideJpegDcOnly(const std::uint8_t* data, std::size_t size, std::uint8_t** 
             out[static_cast<std::size_t>(x)] = Clamp(((src[cx] * q + 4) >> 3) + 128);
         }
     };
-    std::vector<std::uint8_t> yRow(static_cast<std::size_t>(w)), cbRow(static_cast<std::size_t>(w)), crRow(static_cast<std::size_t>(w));
     for (int y = 0; y < h; ++y)
     {
         std::uint8_t* dst = pixels + static_cast<std::size_t>(y) * w * 4;
@@ -362,4 +366,8 @@ bool GlideJpegDcOnly(const std::uint8_t* data, std::size_t size, std::uint8_t** 
     *widthOut = w;
     *heightOut = h;
     return true;
+}
+catch (...)
+{
+    return false;
 }

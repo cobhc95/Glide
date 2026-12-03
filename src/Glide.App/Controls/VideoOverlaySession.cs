@@ -30,6 +30,8 @@ internal sealed class VideoOverlaySession : IDisposable
     private readonly CancellationTokenSource _stop = new();
     private int _front;
     private int _framePending;
+    /// <summary>Counts Dispose and the pump's exit; whichever comes second closes the player (see <see cref="Dispose"/>).</summary>
+    private int _playerReleaseTurns;
     private readonly object _infoGate = new();
     private VideoPlaybackInfo _info;
 
@@ -154,25 +156,40 @@ internal sealed class VideoOverlaySession : IDisposable
     {
         var token = _stop.Token;
         var lastInfo = 0L;
-        while (!token.IsCancellationRequested)
+        try
         {
-            try
+            while (!token.IsCancellationRequested)
             {
-                if (Volatile.Read(ref _framePending) == 0 && _player.TryReadFrame(_scratch, FrameWidth, FrameHeight))
+                try
                 {
-                    Volatile.Write(ref _framePending, 1);
-                    Dispatcher.UIThread.Post(PresentPendingFrame, DispatcherPriority.Render);
+                    if (Volatile.Read(ref _framePending) == 0 && _player.TryReadFrame(_scratch, FrameWidth, FrameHeight))
+                    {
+                        Volatile.Write(ref _framePending, 1);
+                        Dispatcher.UIThread.Post(PresentPendingFrame, DispatcherPriority.Render);
+                    }
+                    var now = Environment.TickCount64;
+                    if (now - lastInfo >= 200) { lastInfo = now; RefreshInfo(); }
                 }
-                var now = Environment.TickCount64;
-                if (now - lastInfo >= 200) { lastInfo = now; RefreshInfo(); }
+                catch
+                {
+                    // A transient native failure must never take down the UI process; keep polling.
+                }
+                token.WaitHandle.WaitOne(5);
             }
-            catch
+        }
+        finally
+        {
+            // 5.2.9: Dispose gave up waiting for this thread (it was still inside the native player); close the player here, now
+            // that nothing uses it any more. An exception on this thread would end Glide, so none leaves it.
+            if (TakeLastPlayerReleaseTurn())
             {
-                // A transient native failure must never take down the UI process; keep polling.
+                try { _player.Dispose(); }
+                catch { /* the process must survive a native close that fails */ }
             }
-            token.WaitHandle.WaitOne(5);
         }
     }
+
+    private bool TakeLastPlayerReleaseTurn() => Interlocked.Increment(ref _playerReleaseTurns) == 2;
 
     private void PresentPendingFrame()
     {
@@ -207,8 +224,12 @@ internal sealed class VideoOverlaySession : IDisposable
     {
         if (_stop.IsCancellationRequested) return;
         _stop.Cancel();
-        if (_pump.IsAlive && Thread.CurrentThread != _pump) _pump.Join(500);
-        _player.Dispose();
+        var pumpStarted = (_pump.ThreadState & System.Threading.ThreadState.Unstarted) == 0;
+        if (pumpStarted && _pump.IsAlive && Thread.CurrentThread != _pump) _pump.Join(500);
+        // 5.2.9: the pump may still be inside _player.TryReadFrame after 500 ms; closing the player under it would free native
+        // memory it is using. Dispose and the pump's exit each take a turn, and the second one closes the player: normally this
+        // call, after a slow frame the pump thread itself.
+        if (!pumpStarted || TakeLastPlayerReleaseTurn()) _player.Dispose();
         FrameReady = null;
         StateChanged = null;
     }

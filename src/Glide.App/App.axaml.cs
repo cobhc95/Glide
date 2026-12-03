@@ -211,7 +211,13 @@ public partial class App : Application
             Glide.Diagnostics.Runtime.LiveDiagnosticTrace.WriteException("ui", "dispatcher_unhandled_exception", e.Exception, new { handled = !fatal });
             if (e.Exception is OutOfMemoryException or InsufficientExecutionStackException)
                 Program.AppendCrashLog(fatal ? "ui_out_of_memory_fatal" : "ui_out_of_memory_recovered", e.Exception.ToString());
-            if (!fatal) e.Handled = true;
+            if (!fatal)
+            {
+                // 5.2.9 (GitHub issue #7): every exception kept from ending Glide leaves a crash.log entry (rate-limited by the
+                // helper, never throws), so a half-finished start-up or a broken handler is no longer silent.
+                RecoveredErrorLog.Note("ui_exception_recovered", e.Exception);
+                e.Handled = true;
+            }
         };
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {

@@ -48,7 +48,7 @@
           <!-- Same two layouts as the viewer's status bar (HomeSurface.ApplyStackedStatusLayout): the info text on its own top line with the
                collapse / close buttons at its right and the buttons on the row below (default), or everything on a single line. -->
           <Grid x:Name="HomeStatusLayoutGrid" ColumnDefinitions="Auto,*,Auto" RowDefinitions="*" Margin="16,8,8,8" ColumnSpacing="8" RowSpacing="0">
-            <TextBlock x:Name="HomeStatusText" Text="Glide  •  Drop an image here" FontSize="12.5" Foreground="{DynamicResource BrushMuted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+            <controls:SafeTextBlock x:Name="HomeStatusText" Text="Glide  •  Drop an image here" FontSize="12.5" Foreground="{DynamicResource BrushMuted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
             <StackPanel x:Name="HomeStatusControlsPanel" Grid.Column="1" Orientation="Horizontal" Spacing="4">
               <Button Classes="statusIcon legacyStatusIcon" IsEnabled="False" ToolTip.Tip="Zoom out"><controls:GlideIconView Kind="ZoomOut" Classes="statusGlyph"/></Button>
               <Button Classes="statusIcon legacyStatusIcon" IsEnabled="False" ToolTip.Tip="Zoom in"><controls:GlideIconView Kind="ZoomIn" Classes="statusGlyph"/></Button>

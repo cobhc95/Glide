@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Rendering.Composition;
+using Glide.App.Services;
 
 namespace Glide.App.Controls;
 
@@ -45,10 +46,14 @@ public sealed class LegacyOverlaySurface : Control
 
     protected override Size ArrangeOverride(Size finalSize)
     {
-        var arranged = base.ArrangeOverride(finalSize);
-        if (_compositorVisual is not null)
-            _compositorVisual.Size = new Vector(arranged.Width, arranged.Height);
-        return arranged;
+        // 5.2.9: a layout failure ends Glide (it leaves through the window procedure); keep the offered size instead.
+        return RenderGuard.Run("LegacyOverlaySurface.ArrangeOverride", () =>
+        {
+            var arranged = base.ArrangeOverride(finalSize);
+            if (_compositorVisual is not null)
+                _compositorVisual.Size = new Vector(arranged.Width, arranged.Height);
+            return arranged;
+        }, finalSize);
     }
 
     private void EnsureCompositorVisual()
@@ -105,7 +110,15 @@ public sealed class LegacyOverlaySurface : Control
     public override void Render(DrawingContext context)
     {
         base.Render(context);
-        if (!UsesCompositionRenderer)
-            Manager?.RenderSurface(context);
+        if (UsesCompositionRenderer || Manager is not { } manager) return;
+        // 5.2.9: a paint failure ends Glide (it leaves through the window procedure); skip this frame's overlays instead.
+        try
+        {
+            manager.RenderSurface(context);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            RenderGuard.Note(ex, "LegacyOverlaySurface.Render");
+        }
     }
 }

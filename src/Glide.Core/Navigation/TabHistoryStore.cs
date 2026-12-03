@@ -62,11 +62,14 @@ public sealed class TabHistoryStore
     /// </summary>
     public static NavigationHistory FromBrowserNavigation(BrowserTabState browser, BrowserNavigationState navigation)
     {
+        // 5.2.9: a session file with "BrowserNavigation":{"Index":0} or "History":null gives a null list: no history, not a crash.
+        var folders = navigation.History;
+        if (folders is null || folders.Count == 0) return new NavigationHistory();
         var entries = new List<NavigationEntry>();
         var index = -1;
-        for (var i = 0; i < navigation.History.Count; i++)
+        for (var i = 0; i < folders.Count; i++)
         {
-            var folder = navigation.History[i];
+            var folder = folders[i];
             try
             {
                 if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) continue;

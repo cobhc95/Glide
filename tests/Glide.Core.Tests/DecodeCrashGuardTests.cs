@@ -60,16 +60,26 @@ public sealed class DecodeCrashGuardTests : IDisposable
     [Theory]
     [InlineData(1, "0xC0000005")] // access violation
     [InlineData(2, "0xC0000094")] // integer divide by zero
-    [InlineData(3, "0xE06D7363")] // a C++ exception leaving the decoder
     public void NativeGuard_SurvivesTheFaultAndReportsIt(int kind, string code)
     {
         var fault = DecodeCrashGuard.NativeGuardSelfTest(kind);
 
         Assert.NotNull(fault);
         Assert.StartsWith(code, fault, StringComparison.Ordinal);
-        if (kind != 3) Assert.Contains("Glide.Native.dll", fault, StringComparison.OrdinalIgnoreCase); // a C++ throw is raised in KernelBase
+        Assert.Contains("Glide.Native.dll", fault, StringComparison.OrdinalIgnoreCase);
 
         Assert.Null(DecodeCrashGuard.NativeGuardSelfTest(0)); // no fault: nothing reported, nothing left over
+    }
+
+    /// <summary>
+    /// 5.2.9: a C++ exception leaving the decoder (out of memory on a large picture) is a plain failed decode: the guard
+    /// catches it as C++, so the file is not recorded as one that crashed and the engine stays on.
+    /// </summary>
+    [Fact]
+    public void NativeGuard_TreatsACppExceptionAsAFailedDecodeNotAFault()
+    {
+        Assert.Equal("fault without a record", DecodeCrashGuard.NativeGuardSelfTest(3));
+        Assert.Null(DecodeCrashGuard.NativeGuardSelfTest(0));
     }
 
     [Fact]

@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using Glide.App.Services;
 
 namespace Glide.App.Controls;
 
@@ -34,6 +35,14 @@ public sealed class LegacyOverlayChrome : Control
         base.Render(context);
         if (!ChromeVisible || Bounds.Width <= 1 || Bounds.Height <= 1) return;
         var accent = (AccentBrush as ISolidColorBrush)?.Color ?? Color.FromRgb(0x36, 0xB8, 0xF4);
-        OverlayFrameChromePainter.Draw(context, BuildSpec(Bounds.Size), accent);
+        // 5.2.9: a paint failure ends Glide (it leaves through the window procedure); skip the chrome for this frame instead.
+        try
+        {
+            OverlayFrameChromePainter.Draw(context, BuildSpec(Bounds.Size), accent);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            RenderGuard.Note(ex, "LegacyOverlayChrome.Render");
+        }
     }
 }

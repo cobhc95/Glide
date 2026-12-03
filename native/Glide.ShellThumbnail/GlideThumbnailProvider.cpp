@@ -58,9 +58,10 @@ namespace
         // Diagnostics are opt-in only; a normal Explorer session never touches the disk here.
         wchar_t path[MAX_PATH]{};
         if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, path))) return;
-        wcscat_s(path, L"\\Glide");
+        // Truncating appends: a path that does not fit means no trace (wcscat_s would end Explorer's thumbnail host instead).
+        if (wcsncat_s(path, L"\\Glide", _TRUNCATE) != 0) return;
         CreateDirectoryW(path, nullptr);
-        wcscat_s(path, L"\\thumbnail-trace.tsv");
+        if (wcsncat_s(path, L"\\thumbnail-trace.tsv", _TRUNCATE) != 0) return;
         FILE* file = nullptr;
         if (_wfopen_s(&file, path, L"a") != 0 || !file) return;
         fwprintf(file, L"%hs\t%s\t%u\t%s\t%llu\t%llu\n",
@@ -188,11 +189,11 @@ namespace
     class GlideThumbnailProvider final : public IThumbnailProvider, public IInitializeWithStream, public IInitializeWithItem
     {
     public:
-        GlideThumbnailProvider() { g_objectCount.fetch_add(1); }
+        GlideThumbnailProvider() = default;
         ~GlideThumbnailProvider()
         {
             if (stream_) stream_->Release();
-            g_objectCount.fetch_sub(1);
+            // The module count drops in moduleReference_'s destructor, after extension_ is destroyed.
         }
 
         // IUnknown
@@ -227,7 +228,8 @@ namespace
             STATSTG stat{};
             if (SUCCEEDED(stream->Stat(&stat, STATFLAG_DEFAULT)) && stat.pwcsName)
             {
-                extension_ = ExtensionFromPath(stat.pwcsName);
+                try { extension_ = ExtensionFromPath(stat.pwcsName); }
+                catch (...) { extension_.clear(); } // std::bad_alloc must not cross the COM boundary
                 CoTaskMemFree(stat.pwcsName);
             }
             // Keep the stream and read it lazily in GetThumbnail: WIC formats pull only the blocks
@@ -245,7 +247,8 @@ namespace
             PWSTR path = nullptr;
             if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path)
             {
-                extension_ = ExtensionFromPath(path);
+                try { extension_ = ExtensionFromPath(path); }
+                catch (...) { extension_.clear(); } // std::bad_alloc must not cross the COM boundary
                 CoTaskMemFree(path);
             }
             // The stream is supplied separately; nothing else to do here.
@@ -315,6 +318,7 @@ namespace
         }
 
     private:
+        glide::thumb::ModuleReference moduleReference_; // first member: destroyed last (DllCanUnloadNow)
         long referenceCount_ = 1;
         IStream* stream_ = nullptr;
         std::wstring extension_;
@@ -335,8 +339,9 @@ namespace
             }
             return E_NOINTERFACE;
         }
-        IFACEMETHODIMP_(ULONG) AddRef() override { return 2; }
-        IFACEMETHODIMP_(ULONG) Release() override { return 1; }
+        // Static object: its references count as module locks, so DllCanUnloadNow says no while a client holds it.
+        IFACEMETHODIMP_(ULONG) AddRef() override { glide::thumb::ModuleAddRef(); return 2; }
+        IFACEMETHODIMP_(ULONG) Release() override { glide::thumb::ModuleRelease(); return 1; }
 
         IFACEMETHODIMP CreateInstance(IUnknown* outer, REFIID riid, void** ppv) override
         {
@@ -347,8 +352,19 @@ namespace
             provider->Release();
             return hr;
         }
-        IFACEMETHODIMP LockServer(BOOL) override { return S_OK; }
+        IFACEMETHODIMP LockServer(BOOL lock) override
+        {
+            if (lock) glide::thumb::ModuleAddRef();
+            else glide::thumb::ModuleRelease();
+            return S_OK;
+        }
     };
+}
+
+namespace glide::thumb
+{
+    void ModuleAddRef() { g_objectCount.fetch_add(1); }
+    void ModuleRelease() { g_objectCount.fetch_sub(1); }
 }
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)

@@ -219,7 +219,7 @@
         <Border x:Name="ViewerStatusSurface" Classes="statusSurface legacyViewerStatus" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="14,0,14,14" ZIndex="400">
           <Grid x:Name="StatusLayoutGrid" ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto" Margin="10,3,4,3" ColumnSpacing="8" RowSpacing="4">
             <StackPanel x:Name="StatusStatsHost" Grid.Row="0" Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-              <TextBlock x:Name="StatusStatsText" Classes="statusStats" Text="Ready" FontWeight="SemiBold" Foreground="{DynamicResource BrushMuted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+              <controls:SafeTextBlock x:Name="StatusStatsText" Classes="statusStats" Text="Ready" FontWeight="SemiBold" Foreground="{DynamicResource BrushMuted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
             </StackPanel>
             <!-- Adaptive layout contract (see ArrangeStatusControls): wide windows keep stats, every icon
                  group and the window buttons on one row. Narrower windows move the stats to a header line

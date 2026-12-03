@@ -2,6 +2,7 @@
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
+using Glide.App.Services;
 using Glide.App.Settings;
 using Glide.Core;
 using Glide.Core.Navigation;
@@ -28,9 +29,14 @@ public partial class MainWindow
                 }
             }
         };
-        options.SuggestedStartLocation = await ResolvePickerFolderAsync(_settings.OpenFileDefaultDirectory, _settings.LastOpenFileDirectory);
-        var files = await StorageProvider.OpenFilePickerAsync(options);
-        var path = files.FirstOrDefault()?.TryGetLocalPath();
+        string? path;
+        try
+        {
+            options.SuggestedStartLocation = await ResolvePickerFolderAsync(_settings.OpenFileDefaultDirectory, _settings.LastOpenFileDirectory);
+            var files = await StorageProvider.OpenFilePickerAsync(options);
+            path = files.FirstOrDefault()?.TryGetLocalPath();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ShowPickerFailure("Open image", ex); return; }
         if (!string.IsNullOrWhiteSpace(path))
         {
             _settings.LastOpenFileDirectory = Path.GetDirectoryName(path) ?? _settings.LastOpenFileDirectory;
@@ -56,6 +62,16 @@ public partial class MainWindow
     private static string AutomaticOverlayLayoutPath() =>
         Path.Combine(SettingsStore.GetSettingsDirectory(), "overlay-layout.json");
 
+    /// <summary>
+    /// 5.2.9: a file or folder picker that fails (Windows refused the dialog, a broken shell extension) is reported over the
+    /// picture and noted in crash.log instead of escaping from a click handler or a hotkey.
+    /// </summary>
+    private void ShowPickerFailure(string dialog, Exception ex)
+    {
+        RecoveredErrorLog.Note("picker_failed", ex, dialog);
+        ShowViewerNotice($"{dialog}: the dialog could not be opened ({ex.Message})");
+    }
+
     private async void OverlayAddClicked(object? sender, RoutedEventArgs e) => await AddOverlayFromPickerAsync();
 
     private async Task AddOverlayFromPickerAsync()
@@ -69,8 +85,13 @@ public partial class MainWindow
                 new FilePickerFileType("Supported image formats") { Patterns = imagePatterns },
                 new FilePickerFileType("Videos") { Patterns = videoPatterns }
             } };
-        options.SuggestedStartLocation = await ResolvePickerFolderAsync(OverlayOptionsView.DefaultDirectory, OverlayOptionsView.RememberFolder ? _settings.LastOverlayDirectory : null);
-        var files = await StorageProvider.OpenFilePickerAsync(options);
+        IReadOnlyList<IStorageFile> files;
+        try
+        {
+            options.SuggestedStartLocation = await ResolvePickerFolderAsync(OverlayOptionsView.DefaultDirectory, OverlayOptionsView.RememberFolder ? _settings.LastOverlayDirectory : null);
+            files = await StorageProvider.OpenFilePickerAsync(options);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ShowPickerFailure("Add overlay", ex); return; }
         foreach (var file in files)
         {
             var path = file.TryGetLocalPath();
@@ -87,19 +108,34 @@ public partial class MainWindow
     private async Task SaveOverlayLayoutAsync()
     {
         if (_overlays?.HasOverlays != true) return;
-        var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+        string? path;
+        try
         {
-            Title = "Save overlay layout",
-            SuggestedFileName = "Glide Overlay Layout.glideoverlay",
-            SuggestedStartLocation = await ResolvePickerFolderAsync(OverlayOptionsView.DefaultDirectory, OverlayOptionsView.RememberFolder ? _settings.LastOverlayDirectory : null),
-            DefaultExtension = "glideoverlay",
-            ShowOverwritePrompt = true,
-            FileTypeChoices = new[] { new FilePickerFileType("Glide overlay layouts") { Patterns = new[] { "*.glideoverlay" } } }
-        });
-        var path = file?.TryGetLocalPath();
+            var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            {
+                Title = "Save overlay layout",
+                SuggestedFileName = "Glide Overlay Layout.glideoverlay",
+                SuggestedStartLocation = await ResolvePickerFolderAsync(OverlayOptionsView.DefaultDirectory, OverlayOptionsView.RememberFolder ? _settings.LastOverlayDirectory : null),
+                DefaultExtension = "glideoverlay",
+                ShowOverwritePrompt = true,
+                FileTypeChoices = new[] { new FilePickerFileType("Glide overlay layouts") { Patterns = new[] { "*.glideoverlay" } } }
+            });
+            path = file?.TryGetLocalPath();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ShowPickerFailure("Save overlay layout", ex); return; }
         if (string.IsNullOrWhiteSpace(path)) return;
         if (OverlayOptionsView.RememberFolder) { _settings.LastOverlayDirectory = Path.GetDirectoryName(path) ?? _settings.LastOverlayDirectory; SaveSettingsAndPublish(); }
-        EnsureOverlays().SaveLayout(path);
+        try
+        {
+            EnsureOverlays().SaveLayout(path);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // 5.2.9: a read-only folder, a full disk or a file in use: say so instead of ending the click handler with it.
+            RecoveredErrorLog.Note("overlay_layout_save_failed", ex);
+            ShowViewerNotice($"Could not save the overlay layout: {ex.Message}");
+            return;
+        }
         _diagnostics.Write("overlay", "layout_saved", new { path });
     }
 
@@ -140,14 +176,19 @@ public partial class MainWindow
 
     private async Task OpenFolderFromPickerAsync()
     {
-        var options = new FolderPickerOpenOptions
+        string? folder;
+        try
         {
-            Title = "Open folder",
-            AllowMultiple = false,
-            SuggestedStartLocation = await ResolveRememberedPickerFolderAsync()
-        };
-        var folders = await StorageProvider.OpenFolderPickerAsync(options);
-        var folder = folders.FirstOrDefault()?.TryGetLocalPath();
+            var options = new FolderPickerOpenOptions
+            {
+                Title = "Open folder",
+                AllowMultiple = false,
+                SuggestedStartLocation = await ResolveRememberedPickerFolderAsync()
+            };
+            var folders = await StorageProvider.OpenFolderPickerAsync(options);
+            folder = folders.FirstOrDefault()?.TryGetLocalPath();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ShowPickerFailure("Open folder", ex); return; }
         if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return;
         RememberPickerDirectory(folder);
         if (_settings.RecentHistoryEnabled) RecentHistoryStore.RecordFolder(folder, _settings.HistorySize);
@@ -201,6 +242,21 @@ public partial class MainWindow
     }
 
     private async void DropReceived(object? sender, DragEventArgs e)
+    {
+        // 5.2.9: an async void handler; a drop that fails (a file that vanished, a data object Windows cannot read) is noted and
+        // dropped instead of escaping.
+        try
+        {
+            await HandleDropAsync(e);
+        }
+        catch (OperationCanceledException) { /* cancellation is the expected way to stop this work */ }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            RecoveredErrorLog.Note("drop_failed", ex);
+        }
+    }
+
+    private async Task HandleDropAsync(DragEventArgs e)
     {
         if (ExplorerDragPaths(e) is not null) return;
         // The main viewer shows images only; dropped videos open as Window-in-Window overlays.

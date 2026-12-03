@@ -426,7 +426,15 @@ extern "C" __declspec(dllexport) int __cdecl GlideVideoOpenW(const wchar_t* path
 // Asks Media Foundation whether any decoder (software, hardware or a Microsoft Store video/audio
 // extension) accepts the given input subtype. *available is 1 when one is registered, 0 when none.
 // Only enumerates registrations; no decoder is loaded.
+static int GlideVideoHasDecoderUnguarded(const GUID* subtype, int isAudio, int* available);
+
+// 5.2.9: every video export runs under the fault guard (GlideGuard.h); a C++ exception is a plain E_FAIL there too.
 extern "C" __declspec(dllexport) int __cdecl GlideVideoHasDecoder(const GUID* subtype, int isAudio, int* available)
+{
+    return GLIDE_GUARDED(static_cast<int>(E_FAIL), GlideVideoHasDecoderUnguarded(subtype, isAudio, available));
+}
+
+static int GlideVideoHasDecoderUnguarded(const GUID* subtype, int isAudio, int* available)
 {
     if (!subtype || !available) return E_POINTER;
     *available = 0;
@@ -449,9 +457,15 @@ extern "C" __declspec(dllexport) int __cdecl GlideVideoHasDecoder(const GUID* su
     return hr;
 }
 
-extern "C" __declspec(dllexport) void __cdecl GlideVideoClose(void* handle)
+static int GlideVideoCloseUnguarded(void* handle)
 {
     delete AsBackend(handle);
+    return 1;
+}
+
+extern "C" __declspec(dllexport) void __cdecl GlideVideoClose(void* handle)
+{
+    (void)GLIDE_GUARDED(0, GlideVideoCloseUnguarded(handle));
 }
 
 static int GlideVideoGetInfoUnguarded(void* handle, GlideVideoInfo* info);
@@ -471,19 +485,19 @@ static int GlideVideoGetInfoUnguarded(void* handle, GlideVideoInfo* info)
 }
 
 extern "C" __declspec(dllexport) int __cdecl GlideVideoSetPlaying(void* handle, int playing)
-{ return handle ? AsBackend(handle)->SetPlaying(playing != 0) : E_POINTER; }
+{ return handle ? GLIDE_GUARDED(static_cast<int>(E_FAIL), AsBackend(handle)->SetPlaying(playing != 0)) : E_POINTER; }
 
 extern "C" __declspec(dllexport) int __cdecl GlideVideoSeek(void* handle, double seconds)
-{ return handle ? AsBackend(handle)->Seek(seconds) : E_POINTER; }
+{ return handle ? GLIDE_GUARDED(static_cast<int>(E_FAIL), AsBackend(handle)->Seek(seconds)) : E_POINTER; }
 
 extern "C" __declspec(dllexport) int __cdecl GlideVideoSetMuted(void* handle, int muted)
-{ return handle ? AsBackend(handle)->SetMuted(muted != 0) : E_POINTER; }
+{ return handle ? GLIDE_GUARDED(static_cast<int>(E_FAIL), AsBackend(handle)->SetMuted(muted != 0)) : E_POINTER; }
 
 extern "C" __declspec(dllexport) int __cdecl GlideVideoSetVolume(void* handle, double volume)
-{ return handle ? AsBackend(handle)->SetVolume(volume) : E_POINTER; }
+{ return handle ? GLIDE_GUARDED(static_cast<int>(E_FAIL), AsBackend(handle)->SetVolume(volume)) : E_POINTER; }
 
 extern "C" __declspec(dllexport) int __cdecl GlideVideoSetLoop(void* handle, int loop)
-{ return handle ? AsBackend(handle)->SetLoop(loop != 0) : E_POINTER; }
+{ return handle ? GLIDE_GUARDED(static_cast<int>(E_FAIL), AsBackend(handle)->SetLoop(loop != 0)) : E_POINTER; }
 
 // Copies the current frame, scaled to width x height, into a top-down opaque BGRA buffer.
 // Returns 1 when a new frame was written, 0 when no new frame is available, or a failed HRESULT.

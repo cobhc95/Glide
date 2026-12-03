@@ -777,8 +777,9 @@ typedef void* (__cdecl* GlideSurfaceAllocator)(void* context, std::uint32_t widt
 
 // EXIF orientation applied while copying the decoded frame into the caller's surface: cache-blocked
 // (64x64 pixel tiles) and split over threads by source row bands, which map to disjoint destination areas.
-// Same mapping as OrientBgra, so pixels are identical to the buffered GlideDecodeImageW path.
-static void OrientIntoSurface(const std::uint8_t* source, std::uint32_t width, std::uint32_t height, std::uint16_t orientation,
+// Same mapping as OrientBgra, so pixels are identical to the buffered GlideDecodeImageW path. 5.2.9: false when a helper thread's band
+// faulted (its rows were never written): the decode then fails instead of showing a partly filled surface.
+static bool OrientIntoSurface(const std::uint8_t* source, std::uint32_t width, std::uint32_t height, std::uint16_t orientation,
                               std::uint8_t* destination, std::uint32_t destinationStride)
 {
     const auto* src = reinterpret_cast<const std::uint32_t*>(source);
@@ -816,11 +817,12 @@ static void OrientIntoSurface(const std::uint8_t* source, std::uint32_t width, s
     GlideHelperThreads helpers(wanted - 1); // 5.2.5: from the process-wide budget (GlideGuard.h)
     const std::uint32_t threads = 1 + helpers.granted;
     const std::uint32_t rows = ((height + threads - 1) / threads + 63) / 64 * 64;
+    std::atomic<bool> ok{ true };
     std::vector<std::thread> workers;
     try
     {
         for (std::uint32_t t = 1; t < threads && t * rows < height; ++t)
-            workers.emplace_back([&band](std::uint32_t b, std::uint32_t e) { GlideGuardedCall(band, b, e); }, t * rows, std::min(height, (t + 1) * rows));
+            workers.emplace_back([&band, &ok](std::uint32_t b, std::uint32_t e) { if (!GlideGuardedCall(band, b, e)) ok = false; }, t * rows, std::min(height, (t + 1) * rows));
     }
     catch (...) { } // a thread could not start: the remaining rows run below
     const std::uint32_t done = static_cast<std::uint32_t>(workers.size()) + 1;
@@ -829,7 +831,10 @@ static void OrientIntoSurface(const std::uint8_t* source, std::uint32_t width, s
     share.Run(band, 0u, std::min(height, rows));
     for (auto& w : workers) w.join();
     share.Finish(&helpers);
+    helpers.Release(); // every helper has ended; a fault in the rows below must not keep their budget (destructors are skipped then)
+    if (!ok) return false;
     if (done * rows < height) band(done * rows, height);
+    return true;
 }
 
 // Strip/row-addressable containers (TIFF strips or tiles, BMP rows) let several decoder instances fill
@@ -977,7 +982,9 @@ static int GlideDecodeImageIntoWUnguarded(const wchar_t* path, GlideSurfaceAlloc
         if (!destination || stride < static_cast<std::uint64_t>(outWidth) * 4ull || bytes > std::numeric_limits<UINT>::max()) hr = E_OUTOFMEMORY;
     }
     if (SUCCEEDED(hr) && upright)
-        OrientIntoSurface(upright, width, height, orientation, destination, stride);
+    {
+        if (!OrientIntoSurface(upright, width, height, orientation, destination, stride)) hr = E_FAIL; // a helper's band faulted
+    }
     else if (SUCCEEDED(hr))
     {
         const unsigned bands = ParallelBandCount(decoder, width, height);
@@ -1020,13 +1027,21 @@ static void AreaAverageToBox(GlideDecodedImage* image, std::uint32_t maxWidth, s
     const std::uint32_t sw = image->width, sh = image->height;
     const std::uint32_t dw = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(sw * ratio + 0.5));
     const std::uint32_t dh = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(sh * ratio + 0.5));
+    // 5.2.9: the work vectors first; when they (or the output) cannot be allocated, keep the larger bitmap rather than fail.
+    std::vector<float> row;
+    std::vector<std::uint32_t> x0, x1;
+    std::vector<float> w0, w1;
+    try
+    {
+        row.resize(static_cast<std::size_t>(dw) * 4);
+        x0.resize(dw); x1.resize(dw);
+        w0.resize(dw); w1.resize(dw);
+    }
+    catch (...) { return; }
     auto* out = static_cast<std::uint8_t*>(CoTaskMemAlloc(static_cast<std::size_t>(dw) * dh * 4));
     if (!out) return; // keep the larger bitmap rather than fail
-    std::vector<float> row(static_cast<std::size_t>(dw) * 4);
     const double fx = static_cast<double>(sw) / dw, fy = static_cast<double>(sh) / dh;
     // Horizontal spans (source columns and their weights) for each output column.
-    std::vector<std::uint32_t> x0(dw), x1(dw);
-    std::vector<float> w0(dw), w1(dw);
     for (std::uint32_t x = 0; x < dw; ++x)
     {
         const double a = x * fx, b = std::min<double>(sw, (x + 1) * fx);
@@ -1953,7 +1968,15 @@ static int GlideEncodeImage2WUnguarded(const wchar_t* path,
 // 1 when this PC can write `format`: a WIC encoder for its container is registered and (for the codecs that
 // come from optional Store extensions: HEIF, AVIF, JPEG XL) a small trial encode succeeds. Called lazily by the
 // managed side the first time a Save as list is built, never at startup.
+static int GlideProbeEncoderWUnguarded(std::uint32_t format);
+
+// 5.2.9: under the fault guard (GlideGuard.h): the trial encode runs whatever HEIF / AVIF / JPEG XL encoder the PC has installed.
 extern "C" __declspec(dllexport) int __cdecl GlideProbeEncoderW(std::uint32_t format)
+{
+    return GLIDE_GUARDED(0, GlideProbeEncoderWUnguarded(format));
+}
+
+static int GlideProbeEncoderWUnguarded(std::uint32_t format)
 {
     const GUID* container = EncodeContainer(format);
     if (!container) return 0;
@@ -2027,10 +2050,10 @@ void GlideOrientBgra(const std::uint8_t* source, std::uint32_t width, std::uint3
     OrientBgra(source, width, height, orientation, destination, destinationWidth);
 }
 
-void GlideOrientIntoSurface(const std::uint8_t* source, std::uint32_t width, std::uint32_t height, std::uint16_t orientation,
+bool GlideOrientIntoSurface(const std::uint8_t* source, std::uint32_t width, std::uint32_t height, std::uint16_t orientation,
                             std::uint8_t* destination, std::uint32_t destinationStride)
 {
-    OrientIntoSurface(source, width, height, orientation, destination, destinationStride);
+    return OrientIntoSurface(source, width, height, orientation, destination, destinationStride);
 }
 
 bool GlideWithinDecodeCap(std::uint64_t width, std::uint64_t height) { return WithinDecodeCap(width, height); }

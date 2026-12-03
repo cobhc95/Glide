@@ -178,7 +178,17 @@ public sealed class FolderWatchService : IDisposable
         lock (_sync)
         {
             if (_disposed) return;
-            if (folder is not null) folder = Path.GetFullPath(folder);
+            if (folder is not null)
+            {
+                // 5.2.9: a malformed path (illegal characters, too long) stops watching quietly, like any other failure below,
+                // instead of throwing into the caller.
+                try { folder = Path.GetFullPath(folder); }
+                catch (Exception)
+                {
+                    StopCore();
+                    return;
+                }
+            }
             if (string.Equals(folder, _folder, StringComparison.OrdinalIgnoreCase) && _watcher is not null) return;
             StopCore();
             if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return;

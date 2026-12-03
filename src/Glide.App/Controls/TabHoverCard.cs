@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Glide.App.Services;
 
 namespace Glide.App.Controls;
 
@@ -72,7 +73,15 @@ internal sealed class TabHoverCard : Panel
 
     private double PictureHeight(double width) => ShowsPicture ? Math.Min(width / _pictureAspect, MaxPictureHeight * _scale) : 0;
 
-    protected override Size MeasureOverride(Size availableSize)
+    // 5.2.9: a layout failure (the tab's name or path is laid out here) leaves through the window procedure and ends Glide;
+    // the card is left empty for that pass instead.
+    protected override Size MeasureOverride(Size availableSize) =>
+        RenderGuard.Run("TabHoverCard.MeasureOverride", () => MeasureCard(), default(Size));
+
+    protected override Size ArrangeOverride(Size finalSize) =>
+        RenderGuard.Run("TabHoverCard.ArrangeOverride", () => ArrangeCard(finalSize), finalSize);
+
+    private Size MeasureCard()
     {
         var horizontalMargin = Text.Margin.Left + Text.Margin.Right;
         Hint.Measure(Size.Infinity);
@@ -91,7 +100,7 @@ internal sealed class TabHoverCard : Panel
         return new Size(width, pictureHeight + Text.DesiredSize.Height);
     }
 
-    protected override Size ArrangeOverride(Size finalSize)
+    private Size ArrangeCard(Size finalSize)
     {
         var pictureHeight = PictureHeight(finalSize.Width);
         PictureHost.Arrange(new Rect(0, 0, finalSize.Width, pictureHeight));

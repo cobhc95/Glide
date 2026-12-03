@@ -86,7 +86,6 @@ extern "C" __declspec(dllexport) int __cdecl GlideHelperThreadsInUse(int* cap)
 
 namespace
 {
-constexpr unsigned long kCppException = 0xE06D7363UL; // a C++ exception that left the decoder
 constexpr unsigned long kGlideRethrow = 0xE0474C01UL;  // 5.2.7: GlideRethrowCallerFault (the fault itself is already recorded)
 
 using Fault = GlideFault;
@@ -113,8 +112,9 @@ bool Survivable(unsigned long code)
     case EXCEPTION_ILLEGAL_INSTRUCTION:
     case EXCEPTION_PRIV_INSTRUCTION:
     case EXCEPTION_STACK_OVERFLOW: // input-driven recursion (nested SVG groups, IFD chains)
-    case kCppException:
         return true;
+    // 5.2.9: a C++ exception (0xE06D7363) is NOT a fault: the filter lets it pass, and GlideCatchCpp (GlideGuard.h) inside every guard
+    // catches it as C++ (destructors run, nothing recorded). Recording it got a file quarantined for a plain std::bad_alloc.
     default:
         return false;
     }
@@ -264,7 +264,7 @@ int SelfTestBody(int kind)
     {
     case 1: { volatile int* nowhere = nullptr; *nowhere = 1; return 1; }       // access violation
     case 2: { volatile int zero = 0; return 10 / zero; }                         // integer divide by zero
-    case 3: throw 42;                                                            // a C++ exception leaving the decoder
+    case 3: throw 42;                                                            // a C++ exception: a plain failure (0), no fault recorded
     case 4: return RecurseForever(0);                                            // stack overflow
     default: return 1;                                                           // no fault
     }
@@ -354,7 +354,8 @@ LONG WINAPI ShutdownFilter(EXCEPTION_POINTERS* pointers)
 extern "C" __declspec(dllexport) int __cdecl GlideNoteCleanExitRecorded(const wchar_t* folder, const wchar_t* version)
 {
     if (!folder || !*folder) return 0;
-    if (swprintf_s(g_shutdownLog, L"%s\\crash.log", folder) < 0) { g_shutdownLog[0] = 0; return 0; }
+    // 5.2.9: truncating form; a folder too long for the buffer means no shutdown line (swprintf_s would end the process instead).
+    if (_snwprintf_s(g_shutdownLog, _TRUNCATE, L"%s\\crash.log", folder) < 0) { g_shutdownLog[0] = 0; return 0; }
     if (version) WideCharToMultiByte(CP_UTF8, 0, version, -1, g_shutdownVersion, static_cast<int>(sizeof(g_shutdownVersion)), nullptr, nullptr);
     g_shutdownVersion[sizeof(g_shutdownVersion) - 1] = 0;
     const LPTOP_LEVEL_EXCEPTION_FILTER previous = SetUnhandledExceptionFilter(ShutdownFilter);

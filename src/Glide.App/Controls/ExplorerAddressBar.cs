@@ -21,7 +21,7 @@ public sealed class ExplorerAddressBar : UserControl
     private readonly StackPanel _crumbs = new() { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
     private readonly Border _crumbHit = new() { Background = Brushes.Transparent };
     private readonly TextBox _edit = new();
-    private readonly TextBlock _error = new();
+    private readonly TextBlock _error = new SafeTextBlock(); // shows a typed path: SafeTextBlock (5.2.9)
     private string _path = "";
     private bool _editing;
 

@@ -167,7 +167,21 @@ public partial class SettingsWindow : Window
         _committed = current.CloneState();
         // Track whether a live preview has been pushed to the viewer since the last commit. Cancel
         // only needs the (expensive) full rollback re-apply when something was actually previewed.
-        _apply = (state, commit) => { _previewDirty = !commit; apply(state, commit); };
+        // 5.2.9: many callers run this from UI callbacks (the live-preview timer, OK, Cancel, Escape, closing, the rollback
+        // posted after close, the customizer buttons, presets, the hotkey preview). A failure is noted in crash.log and never
+        // thrown out of them.
+        _apply = (state, commit) =>
+        {
+            try
+            {
+                _previewDirty = !commit;
+                apply(state, commit);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                RecoveredErrorLog.Note("settings_apply_failed", ex);
+            }
+        };
 
         // XAML controls such as ComboBox can raise SelectionChanged while InitializeComponent is
         // still constructing the tree. Treat that phase exactly like a settings load so early events
@@ -2771,20 +2785,36 @@ public partial class SettingsWindow : Window
         AlternativeFileManagerPathBox.Text = path;
     }
 
-    private async void BrowseAlternativeFileManagerClicked(object? sender, RoutedEventArgs e) => await BrowseAlternativeFileManagerAsync();
+    private async void BrowseAlternativeFileManagerClicked(object? sender, RoutedEventArgs e)
+    {
+        try { await BrowseAlternativeFileManagerAsync(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ShowPickerFailure(ex); }
+    }
+
+    /// <summary>5.2.9: a file or folder picker that fails (Windows refused the dialog, a broken shell extension) is reported in the status line and noted in crash.log.</summary>
+    private void ShowPickerFailure(Exception ex)
+    {
+        RecoveredErrorLog.Note("settings_picker_failed", ex);
+        DirtyText.Text = $"Could not open the picker: {ex.Message}";
+    }
 
     private void ClearAlternativeFileManagerClicked(object? sender, RoutedEventArgs e) => AlternativeFileManagerPathBox.Text = string.Empty;
 
     private async void BrowseExternalClicked(object? sender, RoutedEventArgs e)
     {
         if (sender is not Button { Tag: string slot }) return;
-        var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        string? path;
+        try
         {
-            Title = $"Choose external program {slot}",
-            AllowMultiple = false,
-            FileTypeFilter = new[] { new FilePickerFileType("Windows programs") { Patterns = new[] { "*.exe" } } }
-        });
-        var path = files.FirstOrDefault()?.TryGetLocalPath();
+            var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = $"Choose external program {slot}",
+                AllowMultiple = false,
+                FileTypeFilter = new[] { new FilePickerFileType("Windows programs") { Patterns = new[] { "*.exe" } } }
+            });
+            path = files.FirstOrDefault()?.TryGetLocalPath();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ShowPickerFailure(ex); return; }
         if (string.IsNullOrWhiteSpace(path)) return;
         if (slot == "1") External1Box.Text = path;
         else if (slot == "2") External2Box.Text = path;
@@ -2843,36 +2873,59 @@ public partial class SettingsWindow : Window
     private async void BrowseStartupFolderClicked(object? sender, RoutedEventArgs e) => StartupCustomPathBox.Text = await PickCustomFolderAsync("Choose startup folder") ?? StartupCustomPathBox.Text;
     private async void BrowseNewTabFolderClicked(object? sender, RoutedEventArgs e) => NewTabCustomPathBox.Text = await PickCustomFolderAsync("Choose new-tab folder") ?? NewTabCustomPathBox.Text;
 
+    /// <summary>The picked file, or null when nothing was picked or the picker failed (the status line says so).</summary>
     private async Task<string?> PickCustomFileAsync(string title)
     {
-        var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        try
         {
-            Title = title,
-            AllowMultiple = false,
-            FileTypeFilter = new[]
+            var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
             {
-                new FilePickerFileType("Images") { Patterns = Glide.Core.CodecCapabilityRegistry.RoutedExtensions.Select(x => "*" + x).ToArray() },
-                FilePickerFileTypes.All
-            }
-        });
-        return files.FirstOrDefault()?.TryGetLocalPath();
+                Title = title,
+                AllowMultiple = false,
+                FileTypeFilter = new[]
+                {
+                    new FilePickerFileType("Images") { Patterns = Glide.Core.CodecCapabilityRegistry.RoutedExtensions.Select(x => "*" + x).ToArray() },
+                    FilePickerFileTypes.All
+                }
+            });
+            return files.FirstOrDefault()?.TryGetLocalPath();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            ShowPickerFailure(ex);
+            return null;
+        }
     }
 
+    /// <summary>The picked folder, or null when nothing was picked or the picker failed (the status line says so).</summary>
     private async Task<string?> PickCustomFolderAsync(string title)
     {
-        var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { Title = title, AllowMultiple = false });
-        return folders.FirstOrDefault()?.TryGetLocalPath();
+        try
+        {
+            var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { Title = title, AllowMultiple = false });
+            return folders.FirstOrDefault()?.TryGetLocalPath();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            ShowPickerFailure(ex);
+            return null;
+        }
     }
 
     private async void ImportSettingsClicked(object? sender, RoutedEventArgs e)
     {
-        var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        string? path;
+        try
         {
-            Title = "Import Glide settings",
-            AllowMultiple = false,
-            FileTypeFilter = new[] { new FilePickerFileType("Glide settings") { Patterns = new[] { "*.json" } } }
-        });
-        var path = files.FirstOrDefault()?.TryGetLocalPath();
+            var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "Import Glide settings",
+                AllowMultiple = false,
+                FileTypeFilter = new[] { new FilePickerFileType("Glide settings") { Patterns = new[] { "*.json" } } }
+            });
+            path = files.FirstOrDefault()?.TryGetLocalPath();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { ShowPickerFailure(ex); return; }
         if (string.IsNullOrWhiteSpace(path)) return;
         try
         {

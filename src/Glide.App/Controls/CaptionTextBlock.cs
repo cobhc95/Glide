@@ -1,6 +1,7 @@
 using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Media.TextFormatting;
+using Glide.App.Services;
 
 namespace Glide.App.Controls;
 
@@ -8,16 +9,29 @@ namespace Glide.App.Controls;
 /// A wrapping caption clamped to <see cref="TextBlock.MaxLines"/> that, like Windows Explorer, always ends a clipped
 /// name with an ellipsis. Avalonia's TextBlock drops the overflow silently when the last visible line ends at a break
 /// opportunity ("aerial-view-green-mountains-8k-"), so the last line is rebuilt as "rest of the text" trimmed to one line.
-/// <see cref="TextBlock.Text"/> stays the full name.
+/// <see cref="TextBlock.Text"/> stays the full name. If this extra work fails, the plain layout is kept; if that fails too,
+/// <see cref="SafeTextBlock"/> shows the name on one plain line.
 /// </summary>
-public sealed class CaptionTextBlock : TextBlock
+public sealed class CaptionTextBlock : SafeTextBlock
 {
-    protected override Type StyleKeyOverride => typeof(TextBlock);
-
-    protected override TextLayout CreateTextLayout(string? text)
+    protected override TextLayout CreateBaseTextLayout(string? text)
     {
-        var layout = base.CreateTextLayout(text);
+        var layout = base.CreateBaseTextLayout(text);
         if (string.IsNullOrEmpty(text) || MaxLines <= 0 || TextWrapping == TextWrapping.NoWrap) return layout;
+        try
+        {
+            return ClampToMaxLines(text, layout);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            RecoveredErrorLog.Note("caption_layout_recovered", ex, $"length={text.Length} maxLines={MaxLines}");
+            return layout;
+        }
+    }
+
+    /// <summary>The caption with its last visible line ending in an ellipsis, or with the extension kept whole.</summary>
+    private TextLayout ClampToMaxLines(string text, TextLayout layout)
+    {
         var lines = layout.TextLines;
         var shown = 0;
         foreach (var line in lines) shown += line.Length;
@@ -28,7 +42,7 @@ public sealed class CaptionTextBlock : TextBlock
         var head = text[..keep].TrimEnd();
         var tail = text[keep..].Replace("\n", " ", StringComparison.Ordinal);
         var trimmedTail = TrimToWidth(tail);
-        return base.CreateTextLayout(head.Length == 0 ? trimmedTail : head + "\n" + trimmedTail);
+        return base.CreateBaseTextLayout(head.Length == 0 ? trimmedTail : head + "\n" + trimmedTail);
     }
 
     /// <summary>
@@ -50,7 +64,7 @@ public sealed class CaptionTextBlock : TextBlock
             if (position > dot && position < text.Length) { splitsExtension = true; break; }
         }
         if (!splitsExtension) return layout;
-        var candidate = base.CreateTextLayout(text[..dot] + "\n" + text[dot..]);
+        var candidate = base.CreateBaseTextLayout(text[..dot] + "\n" + text[dot..]);
         return candidate.TextLines.Count <= MaxLines ? candidate : layout;
     }
 

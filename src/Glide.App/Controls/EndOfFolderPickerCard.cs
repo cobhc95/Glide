@@ -40,13 +40,13 @@ public sealed class EndOfFolderPickerCard : Border
 
         var forward = picker.TravelDirection > 0;
         var stack = new StackPanel { Spacing = 3 };
-        stack.Children.Add(new TextBlock
+        stack.Children.Add(new SafeTextBlock
         {
             Text = $"{(forward ? "End" : "Start")} of “{folderName}”", FontSize = 15, FontWeight = FontWeight.SemiBold,
             Foreground = Brushes.White, TextTrimming = TextTrimming.CharacterEllipsis
         });
         var direction = forward ? "next folder" : "previous folder";
-        stack.Children.Add(new TextBlock
+        stack.Children.Add(new SafeTextBlock
         {
             Text = nextFolderName is null ? $"{position} · no {direction}" : $"{position} · {direction}: “{nextFolderName}”",
             FontSize = 12, Foreground = new SolidColorBrush(Color.Parse("#A0FFFFFF")), TextTrimming = TextTrimming.CharacterEllipsis,

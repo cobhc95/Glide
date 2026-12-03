@@ -657,52 +657,68 @@ public partial class MainWindow : Window
 
         Closed += (_, _) =>
         {
-            _diagnostics.Write("window", "closed", new
+            // 5.2.9 (GitHub issue #7): this handler runs from the window's destroy message, where an exception that escapes ends
+            // Glide. Each independent clean-up step runs on its own, in the same order: one that throws is noted in crash.log
+            // (close_cleanup_failed, with the step's name) and the others still run.
+            static void CloseStep(string step, Action cleanup)
+            {
+                try { cleanup(); }
+                catch (Exception ex) { RecoveredErrorLog.Note("close_cleanup_failed", ex, step); }
+            }
+            CloseStep("diagnostics", () => _diagnostics.Write("window", "closed", new
             {
                 lifetime = _windowLifetimeId, forceProcessExit = _forceProcessExit,
                 speedBoostStandby = _closeForSpeedBoostStandby, state = WindowState.ToString(),
                 active = _workspace.Active?.Kind.ToString(), currentPath = _currentPath
-            });
+            }));
             // Overlay persistence is a full-settings decision. A compact cold-launch snapshot must
             // never delete or overwrite the persisted layout on a very-early close.
             if (_deferredStartupSettingsAdopted)
             {
-                var automaticOverlayLayout = AutomaticOverlayLayoutPath();
-                if (OverlayOptionsView.PersistLayoutBetweenSessions)
+                CloseStep("overlay_layout", () =>
                 {
-                    try { if (_overlays is { } overlays) { Directory.CreateDirectory(Path.GetDirectoryName(automaticOverlayLayout)!); overlays.SaveLayout(automaticOverlayLayout, preserveViewState: true); } } catch { }
-                }
-                else
-                {
-                    try { if (File.Exists(automaticOverlayLayout)) File.Delete(automaticOverlayLayout); } catch { }
-                }
+                    var automaticOverlayLayout = AutomaticOverlayLayoutPath();
+                    if (OverlayOptionsView.PersistLayoutBetweenSessions)
+                    {
+                        try { if (_overlays is { } overlays) { Directory.CreateDirectory(Path.GetDirectoryName(automaticOverlayLayout)!); overlays.SaveLayout(automaticOverlayLayout, preserveViewState: true); } } catch { }
+                    }
+                    else
+                    {
+                        try { if (File.Exists(automaticOverlayLayout)) File.Delete(automaticOverlayLayout); } catch { }
+                    }
+                });
             }
-            _overlays?.Dispose();
-            _slideshow?.Dispose();
-            Viewport.SetInteractionBitmap(null);
+            CloseStep("overlays", () => _overlays?.Dispose());
+            CloseStep("slideshow", () => _slideshow?.Dispose());
+            CloseStep("interaction_bitmap", () => Viewport.SetInteractionBitmap(null));
             // Release (not Dispose) before the loader goes away: the interaction preview may also be a
             // cached or retired loader bitmap, which the loader then disposes exactly once.
-            _loader.ReleaseBitmap(_interactionPreviewBitmap);
+            CloseStep("interaction_preview", () => _loader.ReleaseBitmap(_interactionPreviewBitmap));
             _interactionPreviewBitmap = null;
-            ClearWarmTabs();
-            _loader.Dispose();
-            _overlayLoader?.Dispose();
-            _decoderBackend.ProviderFailure -= _providerFailureHandler;
-            _decoderBackend.Dispose();
-            _loadCts?.Cancel(); _loadCts?.Dispose(); _loadCts = null;
-            _hardTopmostTimer.Stop();
-            _folderIndexCts?.Cancel(); _folderIndexCts?.Dispose(); _folderIndexCts = null;
-            _folderWatch?.Dispose(); _folderWatch = null;
-            _explorerFolderWatch?.Dispose(); _explorerFolderWatch = null;
-            _metadataCts?.Cancel(); _metadataCts?.Dispose(); _metadataCts = null;
-            CancelPreviewQualityRecovery();
-            CancelBrowserThumbnailWork();
-            EndManualWindowDrag();
+            CloseStep("warm_tabs", ClearWarmTabs);
+            CloseStep("loader", _loader.Dispose);
+            CloseStep("overlay_loader", () => _overlayLoader?.Dispose());
+            CloseStep("provider_failure_handler", () => _decoderBackend.ProviderFailure -= _providerFailureHandler);
+            CloseStep("decoder_backend", _decoderBackend.Dispose);
+            CloseStep("load_cancel", () => { _loadCts?.Cancel(); _loadCts?.Dispose(); });
+            _loadCts = null;
+            CloseStep("topmost_timer", _hardTopmostTimer.Stop);
+            CloseStep("folder_index_cancel", () => { _folderIndexCts?.Cancel(); _folderIndexCts?.Dispose(); });
+            _folderIndexCts = null;
+            CloseStep("folder_watch", () => _folderWatch?.Dispose());
+            _folderWatch = null;
+            CloseStep("explorer_folder_watch", () => _explorerFolderWatch?.Dispose());
+            _explorerFolderWatch = null;
+            CloseStep("metadata_cancel", () => { _metadataCts?.Cancel(); _metadataCts?.Dispose(); });
+            _metadataCts = null;
+            CloseStep("preview_quality_recovery", CancelPreviewQualityRecovery);
+            CloseStep("browser_thumbnails", CancelBrowserThumbnailWork);
+            CloseStep("window_drag", EndManualWindowDrag);
             // Closing must clear an ordinary in-strip drag too; otherwise a destination/source
             // preview can remain logically armed until the next pointer event.
-            ClearTabDragState();
-            _physicalAttach.Clear();
-            GlideWindowRegistry.Unregister(this);
+            CloseStep("tab_drag", ClearTabDragState);
+            CloseStep("physical_attach", _physicalAttach.Clear);
+            CloseStep("window_registry", () => GlideWindowRegistry.Unregister(this));
             if (_closeForSpeedBoostStandby)
             {
                 ExternalLaunchBroker.DetachForStandby(this);
@@ -858,25 +874,52 @@ public partial class MainWindow : Window
 
         Opened += async (_, _) =>
         {
-            DisableDwmTransitions("opened");
-            GlidePerformanceTrace.Mark("window_opened_start");
-            GlideWindowRegistry.Register(this);
-            App.NoteWindowOpened();
-            ExternalLaunchBroker.Start(this);
-            App.UpdateTrayIconState();
+            // 5.2.9 (GitHub issue #7): each independent start-up step runs on its own. A step that throws is noted in crash.log
+            // (startup_step_failed, with the step's name) and the steps after it still run, instead of the rest of start-up being
+            // skipped without a trace. Only a start-up that got through every step tells the start-up crash-loop breaker that this
+            // start is healthy (StartupHealth.ScheduleSettle at the end).
+            var startupStepFailed = false;
+            void StartupStep(string name, Action step)
+            {
+                try { step(); }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    startupStepFailed = true;
+                    RecoveredErrorLog.Note("startup_step_failed", ex, name);
+                }
+            }
+            BeginSafeStartIfNeeded(); // 5.2.9: the first window of a safe start (MainWindow.SafeStart.cs)
+            StartupStep("register_window", () =>
+            {
+                DisableDwmTransitions("opened");
+                GlidePerformanceTrace.Mark("window_opened_start");
+                GlideWindowRegistry.Register(this);
+                App.NoteWindowOpened();
+            });
+            StartupStep("launch_broker", () =>
+            {
+                ExternalLaunchBroker.Start(this);
+                App.UpdateTrayIconState();
+            });
             // Never wait for settings I/O/deserialization on first presentation. On a normal cold
             // launch the parallel load is usually complete by now; otherwise Glide renders with
             // safe defaults and hydrates secondary behavior immediately after the task completes.
-            AdoptStartupSettingsIfReady(applyVisuals: false);
-            ContinueDeferredStartupSettingsAdoption();
-            if (_settings.StartupDiagnostics) _diagnostics.Enable();
-            _diagnostics.Write("app", "opened", new { renderScaling = TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0, settingsPath = SettingsStore.GetSettingsPath() });
+            StartupStep("settings_adoption", () =>
+            {
+                AdoptStartupSettingsIfReady(applyVisuals: false);
+                ContinueDeferredStartupSettingsAdoption();
+                if (_settings.StartupDiagnostics) _diagnostics.Enable();
+                _diagnostics.Write("app", "opened", new { renderScaling = TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0, settingsPath = SettingsStore.GetSettingsPath() });
+            });
 
-            var explicitStartupPaths = _earlyStartupPaths ?? (!_deferWorkspaceActivation ? ApplyQueuedStartupDestinations() : Array.Empty<string>());
+            var explicitStartupPaths = Array.Empty<string>();
+            StartupStep("startup_destinations", () =>
+                explicitStartupPaths = _earlyStartupPaths ?? (!_deferWorkspaceActivation ? ApplyQueuedStartupDestinations() : Array.Empty<string>()));
             var isColdImageOpen = (!_deferWorkspaceActivation && explicitStartupPaths.Length > 0 && _workspace.Active is ImageTabState) || _earlyStartupTask is not null;
 
-            ApplySettingsVisuals(deferSecondaryChrome: isColdImageOpen);
-            ApplyStartupWholeAppOverlayPreference();
+            StartupStep("settings_visuals", () => ApplySettingsVisuals(deferSecondaryChrome: isColdImageOpen));
+            // A safe start skips the start-in-Overlay preference and the automatic Overlay layout (5.2.9).
+            if (!_safeStart) StartupStep("startup_overlay_mode", ApplyStartupWholeAppOverlayPreference);
 
             if (!isColdImageOpen)
             {
@@ -887,24 +930,31 @@ public partial class MainWindow : Window
                     if (!_deferredStartupSettingsAdopted && App.StartupSettingsTask is { } startupSettingsTask)
                     {
                         try { await startupSettingsTask; } catch { }
-                        if (!_windowLifetimeCts.IsCancellationRequested) AdoptStartupSettingsIfReady(applyVisuals: true);
+                        if (!_windowLifetimeCts.IsCancellationRequested) StartupStep("settings_hydration", () => AdoptStartupSettingsIfReady(applyVisuals: true));
                     }
-                    if (!_windowLifetimeCts.IsCancellationRequested) ApplyConfiguredStartupWorkspace();
+                    // 5.2.9: a restore that throws falls back to the Welcome tab (noted as startup_restore_failed); start-up goes on.
+                    if (!_windowLifetimeCts.IsCancellationRequested) ApplyConfiguredStartupWorkspaceGuarded();
                 }
-                TryScheduleAutomaticOverlayLayoutRestore();
-                RebuildTabStrip();
+                if (!_safeStart) StartupStep("overlay_layout_restore", TryScheduleAutomaticOverlayLayoutRestore);
+                StartupStep("tab_strip", RebuildTabStrip);
             }
             else
             {
                 // Paint the functional shell and present the startup image immediately on the first frame.
                 // Pipelined background pre-decoding ensures the bitmap is already waiting in memory.
-                ShowImageSurface();
+                StartupStep("image_surface", ShowImageSurface);
             }
 
             GlidePerformanceTrace.Mark("opened_call_complete_startup_start");
-            await CompleteOpenedStartupAsync(explicitStartupPaths);
+            try { await CompleteOpenedStartupAsync(explicitStartupPaths); }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                startupStepFailed = true;
+                RecoveredErrorLog.Note("startup_step_failed", ex, "complete_startup");
+            }
             GlidePerformanceTrace.Mark("opened_call_complete_startup_end");
-            ScheduleDecodeIsolationNotice(); // 5.2.7 (GitHub issue #7): crash-loop protection notice, when this start set one
+            StartupStep("decode_isolation_notice", ScheduleDecodeIsolationNotice); // 5.2.7 (GitHub issue #7): crash-loop protection notice, when this start set one
+            StartupStep("safe_start_notice", ShowSafeStartNotice); // 5.2.9: only in the first window of a safe start
 
             // Setting Avalonia's WindowState before the HWND is shown can make the client area
             // occupy the screen while Windows still considers the HWND restored. Reassert the
@@ -915,6 +965,10 @@ public partial class MainWindow : Window
 
             if (!string.IsNullOrWhiteSpace(App.CapturePrintDialogImage))
                 Dispatcher.UIThread.Post(async () => await CapturePrintDialogForDiagnosticsAsync(App.CapturePrintDialogImage!, App.CapturePrintDialogOutput!), DispatcherPriority.Background);
+
+            // 5.2.9: start-up reached its end without a failed step: about 15 s from now (a process-level timer, so closing this
+            // window does not cancel it) this start counts as healthy. Once per process; does nothing when the breaker is off.
+            if (!startupStepFailed && !_windowLifetimeCts.IsCancellationRequested) StartupHealth.ScheduleSettle();
         };
 
         // Resolve the final startup geometry before Windows ever shows the HWND. Applying reference

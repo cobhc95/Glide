@@ -187,13 +187,16 @@ public static class TextTemplate
         return string.IsNullOrWhiteSpace(folder) ? folderPath : folder;
     }
 
-    /// <summary>A date in a .NET custom format; Excel-style YYYY / DD / DDD / DDDD are accepted. Bad formats fall back to the default.</summary>
-    public static string FormatDate(DateTime? date, string? format)
+    /// <summary>
+    /// A date in a .NET custom format; Excel-style YYYY / DD / DDD / DDDD are accepted. Bad formats fall back to the default.
+    /// 5.2.9: a date the current calendar cannot show (Um Al-Qura with 1601-01-01 or a bad EXIF date) is shown in the
+    /// invariant culture instead of throwing (<see cref="SafeDateFormat"/>).
+    /// </summary>
+    public static string FormatDate(DateTime? date, string? format, CultureInfo? culture = null)
     {
         if (date is not { } d) return string.Empty;
         var f = NormalizeDateFormat(format);
-        try { return d.ToString(f, CultureInfo.CurrentCulture); }
-        catch (FormatException) { return d.ToString(DefaultDateFormat, CultureInfo.CurrentCulture); }
+        return SafeDateFormat.Format(d, f, culture ?? CultureInfo.CurrentCulture, DefaultDateFormat);
     }
 
     /// <summary>Excel-style upper-case year and day letters become .NET's lower-case ones (Y and D mean nothing else there).</summary>

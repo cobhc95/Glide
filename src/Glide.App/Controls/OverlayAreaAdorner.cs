@@ -2,6 +2,7 @@ using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using Glide.App.Services;
 
 namespace Glide.App.Controls;
 
@@ -39,6 +40,19 @@ internal sealed class OverlayAreaAdorner : Control
     }
 
     public override void Render(DrawingContext context)
+    {
+        // 5.2.9: a paint failure ends Glide (it leaves through the window procedure); skip the adorner for this frame instead.
+        try
+        {
+            DrawAdorner(context);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            RenderGuard.Note(ex, "OverlayAreaAdorner.Render");
+        }
+    }
+
+    private void DrawAdorner(DrawingContext context)
     {
         var bounds = new Rect(Bounds.Size);
         if (_drawing)

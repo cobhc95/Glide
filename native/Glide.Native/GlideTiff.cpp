@@ -651,7 +651,8 @@ bool MakeLayout(const Rd& rd, const Ifd& ifd, Layout& lay)
         lay.mode = Mode::Rgb;
         return noExtra;
     case 4:
-        if (ifd.photometric == 5 && ifd.bps == 8) { lay.mode = Mode::Cmyk; return noExtra; }
+        // 5.2.9: without the CMYK colour table GlideCmykToBgra writes nothing (uninitialised pixels): this reader declines the file then.
+        if (ifd.photometric == 5 && ifd.bps == 8) { if (!GlideCmykReady()) return false; lay.mode = Mode::Cmyk; return noExtra; }
         if (ifd.photometric != 2 || ifd.extraCount != 1 || (ifd.extra != 1 && ifd.extra != 2)) return false;
         lay.mode = Mode::Rgba; lay.alphaAssociated = ifd.extra == 1;
         return true;
@@ -1172,8 +1173,8 @@ bool GlideTiffDecodeInto(const wchar_t* path, GlideSurfaceAllocator allocate, vo
         *surfaceHeight = outH;
         const LevelJob job{ &doc, &doc.primary, &doc.primaryLayout, 1, upright ? upright : destination,
                             upright ? static_cast<size_t>(w) * 4 : static_cast<size_t>(dstStride), w, h };
-        const bool ok = DecodeLevel(job, ThreadBudget(false));
-        if (ok && upright) GlideOrientIntoSurface(upright, w, h, orientation, destination, dstStride);
+        bool ok = DecodeLevel(job, ThreadBudget(false));
+        if (ok && upright) ok = GlideOrientIntoSurface(upright, w, h, orientation, destination, dstStride);
         if (upright) CoTaskMemFree(upright);
         return ok;
     }

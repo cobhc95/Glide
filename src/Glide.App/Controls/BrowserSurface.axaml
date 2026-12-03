@@ -91,7 +91,7 @@
       <Grid ColumnDefinitions="Auto,Auto,*" Margin="12,0" ColumnSpacing="18">
         <TextBlock x:Name="BrowserItemCountText" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource BrushMuted}" Text="0 items"/>
         <TextBlock x:Name="BrowserSelectionText" Grid.Column="1" VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource BrushMuted}" Text=""/>
-        <TextBlock x:Name="BrowserMessageText" Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right" FontSize="12" Foreground="{DynamicResource BrushMuted}" TextTrimming="CharacterEllipsis" Text=""/>
+        <controls:SafeTextBlock x:Name="BrowserMessageText" Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right" FontSize="12" Foreground="{DynamicResource BrushMuted}" TextTrimming="CharacterEllipsis" Text=""/>
       </Grid>
     </Border>
   </Grid>

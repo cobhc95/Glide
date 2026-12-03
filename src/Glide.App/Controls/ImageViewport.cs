@@ -911,27 +911,29 @@ public sealed class ImageViewport : Control
     {
         base.Render(context);
         RenderCount++;
-        if (!_suppressBackgroundFill && Background is { } background) context.FillRectangle(background, Bounds);
         var frame = _presentedFrame;
-        var interaction = _interactionFrame;
-        var bitmapFrame = _interactionBitmapActive && interaction.Bitmap is not null ? interaction : frame;
-        var bitmap = bitmapFrame.Bitmap;
-        var bitmapPixelSize = bitmapFrame.BitmapSize;
-        if (!_interactionBitmapActive && bitmap is not null && _animationFrame is { } animation)
-        {
-            bitmap = animation;
-            bitmapPixelSize = new Size(animation.PixelSize.Width, animation.PixelSize.Height);
-        }
-        InteractionDiagnostic?.Invoke("viewport.render_begin", new
-        { request = frame.RequestId, bitmap = bitmap is null ? (int?)null : RuntimeHelpers.GetHashCode(bitmap) });
-        if (bitmap is null || bitmapFrame.BitmapSize.Width <= 0 || bitmapFrame.BitmapSize.Height <= 0 ||
-            bitmapFrame.SourceSize.Width <= 0 || bitmapFrame.SourceSize.Height <= 0)
-        {
-            _lastImageDest = default;
-            return;
-        }
+        // 5.2.9: everything below is guarded. An exception thrown while painting leaves through the window procedure and ends
+        // Glide; a frame released while it is drawn is expected and skipped quietly, anything else is also noted in crash.log.
         try
         {
+            if (!_suppressBackgroundFill && Background is { } background) context.FillRectangle(background, Bounds);
+            var interaction = _interactionFrame;
+            var bitmapFrame = _interactionBitmapActive && interaction.Bitmap is not null ? interaction : frame;
+            var bitmap = bitmapFrame.Bitmap;
+            var bitmapPixelSize = bitmapFrame.BitmapSize;
+            if (!_interactionBitmapActive && bitmap is not null && _animationFrame is { } animation)
+            {
+                bitmap = animation;
+                bitmapPixelSize = new Size(animation.PixelSize.Width, animation.PixelSize.Height);
+            }
+            InteractionDiagnostic?.Invoke("viewport.render_begin", new
+            { request = frame.RequestId, bitmap = bitmap is null ? (int?)null : RuntimeHelpers.GetHashCode(bitmap) });
+            if (bitmap is null || bitmapFrame.BitmapSize.Width <= 0 || bitmapFrame.BitmapSize.Height <= 0 ||
+                bitmapFrame.SourceSize.Width <= 0 || bitmapFrame.SourceSize.Height <= 0)
+            {
+                _lastImageDest = default;
+                return;
+            }
             var source = new Rect(bitmapPixelSize);
             var coordinateSize = frame.SourceSize;
             var scale = GetScale();
@@ -949,10 +951,19 @@ public sealed class ImageViewport : Control
 
             if (frame.RequestId != 0) PresentationDrawRecorded?.Invoke(frame.RequestId);
         }
-        catch (Exception ex) when (ex is ObjectDisposedException or NullReferenceException or InvalidOperationException)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            InteractionDiagnostic?.Invoke("viewport.render_skipped_invalid_frame", new
-            { request = frame.RequestId, error = ex.GetType().Name, message = ex.Message });
+            if (ex is not (ObjectDisposedException or NullReferenceException or InvalidOperationException))
+                Glide.App.Services.RenderGuard.Note(ex, "ImageViewport.Render");
+            try
+            {
+                InteractionDiagnostic?.Invoke("viewport.render_skipped_invalid_frame", new
+                { request = frame.RequestId, error = ex.GetType().Name, message = ex.Message });
+            }
+            catch (Exception diagnosticError) when (diagnosticError is not OutOfMemoryException)
+            {
+                // The diagnostic hook must not end the paint it reports on.
+            }
         }
     }
 

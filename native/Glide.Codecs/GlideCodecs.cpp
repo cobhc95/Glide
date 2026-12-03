@@ -15,6 +15,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -189,28 +190,51 @@ namespace
         px[0] = Premul(b, a); px[1] = Premul(g, a); px[2] = Premul(r, a); px[3] = static_cast<std::uint8_t>(a);
     }
 
+    int SehFilter(DWORD code);
+
+    // One band of a job split over threads: a C++ exception or a hardware fault in it becomes `false` here, so it can never end the
+    // process on a worker thread (no handler there) nor skip the join on the calling thread. Two functions because a function with
+    // __try cannot also hold try / catch or objects that need unwinding.
+    template <class Fn>
+    bool BandCatching(Fn& fn, std::uint32_t band)
+    {
+        try { fn(band); return true; }
+        catch (...) { return false; }
+    }
+
+    template <class Fn>
+    bool BandGuarded(Fn& fn, std::uint32_t band)
+    {
+        __try { return BandCatching(fn, band); }
+        __except (SehFilter(GetExceptionCode())) { return false; }
+    }
+
     // Runs f(yBegin, yEnd) over [0, rows) on up to DecodeThreads() threads when the surface is large (5.2.0: the RGB -> BGRA
-    // conversion of a decoded HEIC / JPEG XL picture was a single-threaded 15 - 25 ms pass over 12 MP). Nothing a worker touches can throw.
+    // conversion of a decoded HEIC / JPEG XL picture was a single-threaded 15 - 25 ms pass over 12 MP). False when any band failed
+    // (a fault or a C++ exception); the result is then reported only after every worker has been joined.
     template <class F>
-    void ForRowBands(std::uint32_t rows, std::uint64_t pixels, F&& f)
+    bool ForRowBands(std::uint32_t rows, std::uint64_t pixels, F&& f)
     {
         const std::uint32_t bands = pixels >= (1u << 20) ? std::min(DecodeThreads(), rows) : 1u;
-        if (bands <= 1) { f(0u, rows); return; }
+        if (bands <= 1) { f(0u, rows); return true; }
         auto run = [&](std::uint32_t band)
         {
             f(static_cast<std::uint32_t>(static_cast<std::uint64_t>(rows) * band / bands), static_cast<std::uint32_t>(static_cast<std::uint64_t>(rows) * (band + 1) / bands));
         };
+        std::atomic<bool> failed{ false };
+        auto worker = [&run, &failed](std::uint32_t band) { if (!BandGuarded(run, band)) failed = true; };
         std::vector<std::thread> workers;
         std::uint32_t started = 1;
         try
         {
             workers.reserve(bands - 1);
-            for (; started < bands; ++started) workers.emplace_back(run, started);
+            for (; started < bands; ++started) workers.emplace_back(worker, started);
         }
         catch (...) { /* the bands that could not start run below */ }
-        run(0);
-        for (std::uint32_t band = started; band < bands; ++band) run(band);
-        for (auto& worker : workers) worker.join();
+        worker(0);
+        for (std::uint32_t band = started; band < bands; ++band) worker(band);
+        for (auto& w : workers) w.join();
+        return !failed.load();
     }
 
     struct DownscaleSpan { std::uint32_t first, last; float wFirst, wLast; };
@@ -305,20 +329,24 @@ namespace
             const auto yEnd = static_cast<std::uint32_t>(static_cast<std::uint64_t>(dh) * (band + 1) / bands);
             DownscaleRows(image, out, cols.data(), accs[band].data(), dw, sh, sy, norm, yStart, yEnd);
         };
+        // Every band runs under BandGuarded: a fault or C++ exception fails the downscale after the join instead of ending the process.
+        std::atomic<bool> failed{ false };
+        auto band = [&rows, &failed](std::uint32_t b) { if (!BandGuarded(rows, b)) failed = true; };
         std::vector<std::thread> workers;
         std::uint32_t started = 1;
         try
         {
             workers.reserve(bands - 1);
-            for (; started < bands; ++started) workers.emplace_back(rows, started);
+            for (; started < bands; ++started) workers.emplace_back(band, started);
         }
         catch (...)
         {
             // A worker could not be started: the remaining bands run on this thread below.
         }
-        rows(0);
-        for (std::uint32_t band = started; band < bands; ++band) rows(band);
+        band(0);
+        for (std::uint32_t b = started; b < bands; ++b) band(b);
         for (auto& worker : workers) worker.join();
+        if (failed.load()) return false;
         image = static_cast<Bgra&&>(out);
         return true;
     }
@@ -370,7 +398,7 @@ namespace
         if (heif_image_get_bits_per_pixel_range(img, heif_channel_interleaved) != 8) return false;
         if (!req.image.Allocate(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h))) return false;
         const bool premultiplied = heif_image_is_premultiplied_alpha(img) != 0;
-        ForRowBands(static_cast<std::uint32_t>(h), static_cast<std::uint64_t>(w) * h, [&](std::uint32_t yBegin, std::uint32_t yEnd)
+        return ForRowBands(static_cast<std::uint32_t>(h), static_cast<std::uint64_t>(w) * h, [&](std::uint32_t yBegin, std::uint32_t yEnd)
         {
             for (std::uint32_t y = yBegin; y < yEnd; ++y)
             {
@@ -384,7 +412,6 @@ namespace
                 }
             }
         });
-        return true;
     }
 
     // 5.2.0: a HEIF file often carries a small thumbnail item (iPhone: 320 px, referenced with 'thmb'). When one is at least as large as
@@ -679,7 +706,7 @@ namespace
                 if (!s || !req.image.Allocate(req.width, req.height)) return false;
                 const std::uint32_t n = format.num_channels;
                 const std::uint8_t* const source = s;
-                ForRowBands(req.height, static_cast<std::uint64_t>(req.width) * req.height, [&](std::uint32_t yBegin, std::uint32_t yEnd)
+                return ForRowBands(req.height, static_cast<std::uint64_t>(req.width) * req.height, [&](std::uint32_t yBegin, std::uint32_t yEnd)
                 {
                     for (std::uint32_t y = yBegin; y < yEnd; ++y)
                     {
@@ -694,7 +721,6 @@ namespace
                         }
                     }
                 });
-                return true;
             }
             case JXL_DEC_SUCCESS:
                 return false; // finished without producing a frame
@@ -1031,29 +1057,43 @@ namespace
         std::vector<std::uint8_t> data;
         size_t position = 0;
     };
+    // OpenJPEG is C: a C++ exception (std::bad_alloc from resize) must never unwind through its frames, so each callback catches
+    // everything and returns OpenJPEG's failure value instead.
     OPJ_SIZE_T SinkWrite(void* buffer, OPJ_SIZE_T bytes, void* user)
     {
-        auto* sink = static_cast<MemorySink*>(user);
-        if (sink->position + bytes > sink->data.size()) sink->data.resize(sink->position + bytes);
-        std::memcpy(sink->data.data() + sink->position, buffer, bytes);
-        sink->position += bytes;
-        return bytes;
+        try
+        {
+            auto* sink = static_cast<MemorySink*>(user);
+            if (sink->position + bytes > sink->data.size()) sink->data.resize(sink->position + bytes);
+            std::memcpy(sink->data.data() + sink->position, buffer, bytes);
+            sink->position += bytes;
+            return bytes;
+        }
+        catch (...) { return static_cast<OPJ_SIZE_T>(-1); }
     }
     OPJ_OFF_T SinkSkip(OPJ_OFF_T bytes, void* user)
     {
-        auto* sink = static_cast<MemorySink*>(user);
-        if (bytes < 0 && static_cast<size_t>(-bytes) > sink->position) return -1;
-        sink->position = static_cast<size_t>(static_cast<OPJ_OFF_T>(sink->position) + bytes);
-        if (sink->position > sink->data.size()) sink->data.resize(sink->position);
-        return bytes;
+        try
+        {
+            auto* sink = static_cast<MemorySink*>(user);
+            if (bytes < 0 && static_cast<size_t>(-bytes) > sink->position) return -1;
+            sink->position = static_cast<size_t>(static_cast<OPJ_OFF_T>(sink->position) + bytes);
+            if (sink->position > sink->data.size()) sink->data.resize(sink->position);
+            return bytes;
+        }
+        catch (...) { return -1; }
     }
     OPJ_BOOL SinkSeek(OPJ_OFF_T position, void* user)
     {
-        auto* sink = static_cast<MemorySink*>(user);
-        if (position < 0) return OPJ_FALSE;
-        sink->position = static_cast<size_t>(position);
-        if (sink->position > sink->data.size()) sink->data.resize(sink->position);
-        return OPJ_TRUE;
+        try
+        {
+            auto* sink = static_cast<MemorySink*>(user);
+            if (position < 0) return OPJ_FALSE;
+            sink->position = static_cast<size_t>(position);
+            if (sink->position > sink->data.size()) sink->data.resize(sink->position);
+            return OPJ_TRUE;
+        }
+        catch (...) { return OPJ_FALSE; }
     }
 
     bool EncodeJpeg2000(const std::uint8_t* bgra, std::uint32_t width, std::uint32_t height, bool codestream,

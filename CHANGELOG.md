@@ -4,6 +4,30 @@ All notable changes to Glide Image Viewer are documented here. The format is bas
 [Keep a Changelog](https://keepachangelog.com/), and the project uses dotted feature releases with
 hyphenated follow-up corrections (for example `4.2.0-1`).
 
+## [Unreleased]
+
+## [5.2.9] - 2026-12-03
+
+### Fixed
+- Glide could close on every start with "length must be greater than zero" in crash.log (GitHub issue #7, reported on 5.2.7). With **Show full path in title** on, a tab whose path was too long for the tab was shortened by Avalonia's prefix-ellipsis text trimming, which fails for some texts while the window is being drawn; an error at that point ends Glide, and because the tab was restored at the next start, Glide closed again each time. Glide now shortens the path itself (`PathEllipsis`, `PathTextBlock`) and no longer uses that trimming anywhere; a test keeps it out of the code.
+- Viewer: a picture that takes very long to decode (a huge scan, a cloud file that has to download, a stalled network or USB drive) could hold both decode slots, so no other picture appeared and Glide looked frozen until that decode ended; after a restart the restored session started the same decode again (GitHub issue #7, 5.2.7; the picture is not known, so this is the most likely cause, not a confirmed one). A second request for the same picture now joins the running decode, and a picture you have left gives up its slot after 2 seconds while it finishes in the background (at most 2 such decodes at once).
+- Viewer: when memory was too low for the full-size frame, Glide retried the full decode in an endless loop; it now stops until the view needs more or another picture is shown. The sharper frame that follows a fast preview is now really swapped in (the check ran on the wrong thread and failed silently, leaving the old frame held in memory).
+- Low memory: the clean-up no longer blocks the window with a full garbage collection, and no longer pushes Glide's memory out of RAM while a Glide window is on screen.
+- Closing a window while a left picture was being reduced in the background could free that picture mid-copy, which can end Glide; the picture is now freed when the copy ends.
+- Dates outside the range of the regional calendar (for example an unset file date with Windows set to Arabic (Saudi Arabia)) threw an error each time the picture or folder was shown; they now fall back to the invariant format (`SafeDateFormat`).
+- Settings: an error while applying a change, in a file picker, in profiles, or while copying the memory report when another program holds the clipboard is now caught and reported instead of escaping.
+- Session and settings files: a damaged session file now loses only the damaged tabs (a missing Explorer history list failed on every lookup); an unreadable settings file is copied to `glide.settings.json.unreadable-<time>` before defaults are used, instead of being overwritten by them.
+- Explorer thumbnail provider and codecs (native): a file that shrinks while its thumbnail is read no longer overruns a buffer; a decoder fault no longer travels through managed code into Explorer's thumbnail host; the provider can no longer be unloaded while its code runs; out-of-memory inside OpenJPEG callbacks and codec helper threads fails the decode instead of ending the process.
+- Native decoders: an ordinary out-of-memory on a large picture is a failed decode, no longer recorded as a file that crashed Glide; a data folder path near 260 characters no longer ends Glide at start-up; CMYK pictures are no longer shown from unwritten memory when the colour table is missing.
+
+### Added
+- **Safe start**: when Glide closed while starting twice in a row, the next start opens the Welcome tab instead of the last tabs, skips Overlay mode and the saved Overlay layout, and shows a notice with **Restore tabs**. `Glide.exe --safe-start` does the same on request. The last session is kept in `glide.workspace-session.safe-start.json`.
+- crash.log now also records errors Glide recovered from (`ui_exception_recovered`, `text_layout_recovered`, `render_recovered`, `startup_step_failed` and others, at most 3 per kind and 20 per session), so a problem that does not close Glide still leaves a trace.
+
+### Changed
+- Text that shows file names or paths with an ellipsis (`SafeTextBlock`) and Glide's own drawing code (`RenderGuard`) fall back to a plain result when layout or drawing fails, because an error at that point cannot be caught anywhere else and ends Glide.
+- The file size in the status bar is read in the background and appears a moment after a new picture.
+
 ## [5.2.8] - 2026-12-02
 
 ### Added

@@ -96,17 +96,59 @@ public partial class MainWindow
             _browserThumbnails.MemoryCache?.Clear();
             Glide.App.Services.GpuResourceBudget.RequestPurge(); // stale GPU textures (old frames, thumbnails) on the next render
             _trimmedForIdle = true;
-            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-            if (OperatingSystem.IsWindows()) SetProcessWorkingSetSize((IntPtr)(-1), (IntPtr)(-1), (IntPtr)(-1));
-            if (diagnosticsEvent == "trimmed_for_idle") _diagnostics.Write("window", diagnosticsEvent, new { released, kept = keep.Count });
-            else _diagnostics.Write("memory", diagnosticsEvent, new { released, kept = keep.Count });
+            if (diagnosticsEvent == "trimmed_for_idle")
+            {
+                GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                if (OperatingSystem.IsWindows()) SetProcessWorkingSetSize((IntPtr)(-1), (IntPtr)(-1), (IntPtr)(-1));
+                _diagnostics.Write("window", diagnosticsEvent, new { released, kept = keep.Count });
+            }
+            else
+            {
+                var onScreen = AnyGlideWindowOnScreen();
+                CollectForLowMemory(onScreen);
+                _diagnostics.Write("memory", diagnosticsEvent, new { released, kept = keep.Count, emptiedWorkingSet = !onScreen });
+            }
         }
         catch (Exception ex)
         {
             _trimmedForIdle = true; // do not retry every tick
             _diagnostics.Write("window", "trim_for_idle_failed", new { error = ex.GetType().Name });
         }
+    }
+
+    /// <summary>
+    /// 5.2.9 (issue #7): the heap clean-up of the low-memory trim, off the UI thread. It used to run a blocking, compacting
+    /// full collection on the UI thread and then empty the working set: the picture on screen was paged out, and the UI and
+    /// render threads then waited for the disk while memory was short. While a Glide window is on screen the collection does
+    /// not block (a blocking full collection stops every managed thread, whichever thread asks for it) and the working set is
+    /// left alone. With every Glide window minimised or hidden, the old full clean-up runs, now on a worker thread.
+    /// </summary>
+    private static void CollectForLowMemory(bool windowOnScreen)
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (windowOnScreen)
+                {
+                    GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: false, compacting: false);
+                    return;
+                }
+                GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                if (OperatingSystem.IsWindows()) SetProcessWorkingSetSize((IntPtr)(-1), (IntPtr)(-1), (IntPtr)(-1));
+            }
+            catch { /* memory clean-up is best effort */ }
+        });
+    }
+
+    /// <summary>True while any Glide window is visible and not minimised (UI thread).</summary>
+    private static bool AnyGlideWindowOnScreen()
+    {
+        foreach (var window in Glide.App.Platform.GlideWindowRegistry.Snapshot())
+            if (window.IsVisible && window.WindowState != Avalonia.Controls.WindowState.Minimized) return true;
+        return false;
     }
 
     /// <summary>Input or activation after an idle trim: prepare the neighbours again.</summary>

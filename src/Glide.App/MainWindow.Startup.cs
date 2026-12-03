@@ -291,8 +291,12 @@ public partial class MainWindow
         if (applyVisuals)
         {
             ApplySettingsVisuals();
-            ApplyStartupWholeAppOverlayPreference();
-            TryScheduleAutomaticOverlayLayoutRestore();
+            // 5.2.9: a safe start skips the start-in-Overlay preference and the automatic Overlay layout (MainWindow.SafeStart.cs).
+            if (!_safeStart)
+            {
+                ApplyStartupWholeAppOverlayPreference();
+                TryScheduleAutomaticOverlayLayoutRestore();
+            }
         }
         _diagnostics.Write("startup", "settings_adopted", new { deferred = true });
     }
@@ -378,7 +382,9 @@ public partial class MainWindow
         MinWidth = 180.0 / scale;
         MinHeight = 520.0 / scale;
 
-        if (!_settings.RememberWindowPlacement || _settings.WindowWidth < 400 || _settings.WindowHeight < 300)
+        // 5.2.9: a hand-edited or damaged settings file can hold NaN or huge sizes; those are not a remembered placement.
+        if (!_settings.RememberWindowPlacement || !double.IsFinite(_settings.WindowWidth) || !double.IsFinite(_settings.WindowHeight) ||
+            _settings.WindowWidth < 400 || _settings.WindowHeight < 300 || _settings.WindowWidth > 100_000 || _settings.WindowHeight > 100_000)
         {
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             return;

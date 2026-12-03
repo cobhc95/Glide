@@ -438,7 +438,8 @@ int PdfGuarded(Body& body, int failure, bool& faulted)
     int result;
     __try
     {
-        result = body();
+        // 5.2.9: a C++ exception is a plain failed render (GlideCatchCpp, GlideGuard.h): the engine stays on, nothing is recorded.
+        result = GlideCatchCpp(body, kStatusFailed);
     }
     __except (PdfFaultFilter(GetExceptionCode(), GetExceptionInformation()))
     {

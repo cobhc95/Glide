@@ -245,12 +245,17 @@ bool DecodeCmyk(tjhandle h, const Input& in, std::uint8_t* dst, int pitch, int o
     // 5.2.5: the workers run under the fault guard like every other decoder thread (a fault there ended the process). The rows of a
     // worker that faulted stay unconverted (the picture is wrong, the process alive), as for any other band that fails.
     auto guardedConvert = [&convert](int yBegin, int yEnd) { GlideGuardedCall(convert, yBegin, yEnd); };
+    unsigned leftover = parts; // 5.2.9: first part no worker took (a thread could not start); converted after the join
     try { for (unsigned p = 1; p < parts && static_cast<int>(p) * chunk < outH; ++p) workers.emplace_back(guardedConvert, static_cast<int>(p) * chunk, std::min(outH, static_cast<int>(p + 1) * chunk)); }
-    catch (...) { for (unsigned p = static_cast<unsigned>(workers.size()) + 1; p < parts && static_cast<int>(p) * chunk < outH; ++p) convert(static_cast<int>(p) * chunk, std::min(outH, static_cast<int>(p + 1) * chunk)); }
+    catch (...) { leftover = static_cast<unsigned>(workers.size()) + 1; }
     GlideCallerShare share; // 5.2.7: the join always runs (GlideGuard.h)
     share.Run(convert, 0, std::min(outH, chunk));
     for (auto& w : workers) w.join();
     share.Finish(&helpers);
+    // No worker is alive any more: the leftover parts run here, under the export's guard (a fault there can no longer leave workers
+    // writing into a destination the caller has already released). The helpers go back first, as a fault skips destructors.
+    helpers.Release();
+    for (unsigned p = leftover; p < parts && static_cast<int>(p) * chunk < outH; ++p) convert(static_cast<int>(p) * chunk, std::min(outH, static_cast<int>(p + 1) * chunk));
     return true;
 }
 
@@ -317,7 +322,8 @@ bool FindEmbeddedPreview(const std::uint8_t* d, std::size_t n, std::size_t& offs
                 {
                     const std::size_t en = ifd + 2 + e * 12;
                     if (u16(en) != 0xB002) continue;
-                    const std::size_t entries = u32(en + 4) / 16, at = u32(en + 8);
+                    // 5.2.9: at most 64 MP entries (real files hold a handful; a crafted count asked for up to 2^28 iterations).
+                    const std::size_t entries = std::min<std::size_t>(u32(en + 4) / 16, 64), at = u32(en + 8);
                     for (std::size_t k = 1; k < entries; ++k)
                     {
                         // MP type: only the large-thumbnail classes (0x010001 VGA, 0x010002 full HD). Gain maps,
@@ -590,6 +596,9 @@ bool TurboDecodeBoundedFromInput(const Input& in, std::uint32_t maxWidth, std::u
     if (choice == GlideJpegFirstViewWic) return false;
     const bool useEmbedded = choice == GlideJpegFirstViewEmbedded;
     if (useEmbedded && !ReadHeader(turbo.h, embedded, hdr)) return false;
+    // 5.2.9: the embedded preview can be CMYK when the main image is not: the same readiness check as for the main image above (without
+    // the colour table GlideCmykToBgra writes nothing and the caller would show uninitialised pixels).
+    if (useEmbedded && hdr.cmyk && !GlideCmykReady()) return false;
     const Input& source = useEmbedded ? embedded : in;
     // Explorer thumbnails of a progressive file: the DC scan alone is a 1/8 picture (see DecodeProgressiveDc). Used when 1/8 still
     // covers the tile; otherwise (a small source) the one-shot scaled decode below.
@@ -702,8 +711,8 @@ bool GlideTurboDecodeInto(const wchar_t* path, GlideSurfaceAllocator allocate, v
     std::uint8_t* target = upright ? upright : destination;
     const int pitch = upright ? static_cast<int>(width * 4) : static_cast<int>(dstStride);
 
-    const bool ok = DecodeFrame(turbo.h, in, hdr, target, pitch, cfg);
-    if (ok && upright) GlideOrientIntoSurface(upright, width, height, orientation, destination, dstStride);
+    bool ok = DecodeFrame(turbo.h, in, hdr, target, pitch, cfg);
+    if (ok && upright) ok = GlideOrientIntoSurface(upright, width, height, orientation, destination, dstStride);
     if (upright) CoTaskMemFree(upright);
     return ok;
 }

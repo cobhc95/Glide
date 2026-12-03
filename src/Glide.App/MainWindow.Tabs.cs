@@ -202,18 +202,21 @@ public partial class MainWindow
             });
             var fullPath = TabFullPath(tab);
             var showFullPath = _settings.FullPathInTitle && fullPath is not null;
-            if (showText) content.Children.Add(titleText = new TextBlock
+            // Roomy tabs use an ellipsis; very narrow tabs simply clip, like a browser, rather than showing only "…".
+            // A full path keeps its file-name end through PathTextBlock, which shortens the string itself: Avalonia's
+            // prefix-ellipsis text trimming threw inside the render pass and ended Glide (issue #7, 5.2.7).
+            var roomyTitle = textAvailable >= 36;
+            if (showText)
             {
-                Text = showFullPath ? fullPath : tab.Title,
-                FontSize = 12.5,
-                // Roomy tabs use an ellipsis (a full path keeps its file-name end); very narrow tabs
-                // simply clip, like a browser, rather than showing only "…".
-                TextTrimming = textAvailable < 36 ? TextTrimming.None
-                    : showFullPath ? TextTrimming.PrefixCharacterEllipsis : TextTrimming.CharacterEllipsis,
-                MaxWidth = textAvailable,
-                ClipToBounds = true,
-                VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center
-            });
+                titleText = showFullPath && roomyTitle ? new PathTextBlock() : new SafeTextBlock();
+                titleText.Text = showFullPath ? fullPath : tab.Title;
+                titleText.FontSize = 12.5;
+                titleText.TextTrimming = roomyTitle && !showFullPath ? TextTrimming.CharacterEllipsis : TextTrimming.None;
+                titleText.MaxWidth = textAvailable;
+                titleText.ClipToBounds = true;
+                titleText.VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center;
+                content.Children.Add(titleText);
+            }
             body.Child = content;
             grid.Children.Add(body);
 
@@ -1332,6 +1335,9 @@ public partial class MainWindow
 
     private void ApplyConfiguredStartupWorkspace()
     {
+        // 5.2.9 (start-up crash-loop breaker): a safe start opens the Welcome tab; the last session is set aside for its
+        // "Restore tabs" button (MainWindow.SafeStart.cs).
+        if (TryApplySafeStartWorkspace()) return;
         var action = string.IsNullOrWhiteSpace(_settings.StartupAction) ? "Welcome tab" : _settings.StartupAction;
         if (string.Equals(action, "Open last session", StringComparison.OrdinalIgnoreCase))
         {

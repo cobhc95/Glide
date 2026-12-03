@@ -55,6 +55,17 @@ extern thread_local int g_glideGuardDepth;
 
 GlideActivity GlideActivityMarkDecode(bool* marked); // 5.2.7 (review): "decode" for an outermost guarded call that set no stage itself
 
+// 5.2.9: a C++ exception (std::bad_alloc from a large picture) is an ordinary failed call, not a native fault. GlideGuardFilter lets it
+// pass (it is not survivable), and every guarded body runs through GlideCatchCpp, so it is caught as C++ right inside the guard
+// (destructors run, nothing is recorded, the file is not skipped) and the call returns `failure`. This also means no C++ exception
+// ever leaves a guarded export. A separate function because a function with __try cannot also hold try / catch.
+template <typename Body>
+int GlideCatchCpp(Body& body, int failure)
+{
+    try { return body(); }
+    catch (...) { return failure; }
+}
+
 template <typename Body>
 int GlideGuarded(Body& body, int failure)
 {
@@ -64,7 +75,7 @@ int GlideGuarded(Body& body, int failure)
     int result;
     __try
     {
-        result = body();
+        result = GlideCatchCpp(body, failure);
     }
     __except (GlideGuardFilter(GetExceptionCode(), GetExceptionInformation()))
     {
@@ -192,7 +203,7 @@ struct GlideCallerShare
 };
 
 // For threads a decoder starts itself (they are not under the export's guard): runs fn(args...) under the guard, false after a
-// fault. The file is memory-mapped in several decoders, so a page that cannot be read faults on whichever thread touches it.
+// fault or a C++ exception (GlideCatchCpp). The file is memory-mapped in several decoders, so a page that cannot be read faults on whichever thread touches it.
 template <typename Fn, typename... Args>
 bool GlideGuardedCall(Fn& fn, Args... args)
 {

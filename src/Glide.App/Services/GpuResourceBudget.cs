@@ -82,6 +82,11 @@ internal static class GpuResourceBudget
             {
                 // Best effort: a lost device or a software surface must never break painting.
             }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // 5.2.9: this runs on the render thread, where an exception ends Glide. Anything else is noted (rate-limited) and skipped.
+                RenderGuard.Note(ex, "GpuResourceBudget.Operation.Render");
+            }
         }
     }
 }

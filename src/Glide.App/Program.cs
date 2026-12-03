@@ -38,11 +38,22 @@ internal static partial class Program
         // Example: Glide.exe --perf-trace "C:\temp\glide-start.tsv" image.jpg
         var appArgs = new List<string>(args.Length);
         var forceNewInstance = false;
+        var safeStartRequested = false;
         for (var i = 0; i < args.Length; i++)
         {
             if (args[i].Equals("--diagnostic-trace", StringComparison.OrdinalIgnoreCase))
             {
                 diagnosticTraceRequested = true;
+                continue;
+            }
+            // 5.2.9: Glide.exe --safe-start [files or folders]: start without reopening the last tabs (the Welcome tab opens
+            // instead; the "Restore tabs" button of the notice brings them back) and without the automatic Overlay layout or
+            // start-in-Overlay preference; settings are kept. Files or folders given with it still open. It applies when no Glide
+            // is running (a running Glide just receives the files). The same safe start happens by itself after Glide closed
+            // while starting twice in a row (Services/StartupHealth.cs).
+            if (args[i].Equals(StartupHealth.SafeStartSwitch, StringComparison.OrdinalIgnoreCase))
+            {
+                safeStartRequested = true;
                 continue;
             }
             if (args[i].Equals("--perf-trace", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
@@ -175,6 +186,13 @@ internal static partial class Program
             // This process now creates a UI (normally as the elected broker owner). Start the crash
             // breadcrumb file only here so short-lived forwarding helpers cannot overwrite the owner trace.
             StartupTrace.Write("ui_process", $"owner={electedBrokerOwner}");
+            // 5.2.9 (GitHub issue #7): the start-up crash-loop breaker. Glide that closed while starting twice in a row (or
+            // --safe-start) starts without the last session; synchronous and tiny, before Avalonia. Not for a background start
+            // without files (no window, nothing restored) or the benchmark / diagnostics harness modes.
+            var startupHarness = App.BenchmarkExitAfterFirstFrame || App.NotifyFirstFrameEventName is not null ||
+                                 App.AutoExportDiagnostics || App.CapturePrintDialogImage is not null;
+            if (!startupHarness && (!App.StartHidden || App.StartupPaths.Count > 0))
+                StartupHealth.Evaluate(safeStartRequested);
             ConfigureDecodeIsolation();
             if (electedBrokerOwner) _ = Task.Run(StartupTrace.TrimIfLarge);
             if (diagnosticTraceRequested)
@@ -193,6 +211,8 @@ internal static partial class Program
             AppDomain.CurrentDomain.ProcessExit += (_, _) =>
             {
                 LiveDiagnosticTrace.Write("process", "process_exit_event");
+                // 5.2.9: no StartupHealth.MarkSettled here: this event also runs after a fatal start-up failure (Main's catch returns 1),
+                // which must count as a failed start. The clean exit settles in EndUiProcess.
                 Glide.Imaging.DecodeCrashGuard.Shutdown(); // a clean exit: decodes still running are not held against their files
             };
             // 5.2.4 (GitHub issue #7): files that ended an earlier session are isolated, then skipped; this session's decodes are
@@ -282,6 +302,7 @@ internal static partial class Program
     /// </summary>
     private static void EndUiProcess(int exitCode, string exitReason)
     {
+        StartupHealth.MarkSettled(); // 5.2.9: a clean exit is not a failed start (never throws)
         var glideData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Glide");
         Glide.Imaging.ProcessShutdown.EndProcess(exitCode, glideData, AppVersion.DiagnosticTag, () =>
         {

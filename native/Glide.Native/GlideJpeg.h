@@ -13,7 +13,8 @@ typedef void* (__cdecl* GlideSurfaceAllocator)(void* context, std::uint32_t widt
 // Shared with GlideNative.cpp (same EXIF mapping, so turbo and WIC results are interchangeable).
 void GlideOrientBgra(const std::uint8_t* source, std::uint32_t width, std::uint32_t height,
                      std::uint16_t orientation, std::uint8_t* destination, std::uint32_t destinationWidth);
-void GlideOrientIntoSurface(const std::uint8_t* source, std::uint32_t width, std::uint32_t height, std::uint16_t orientation,
+// False when a helper thread's band faulted (rows left unwritten): the caller fails that decode.
+bool GlideOrientIntoSurface(const std::uint8_t* source, std::uint32_t width, std::uint32_t height, std::uint16_t orientation,
                             std::uint8_t* destination, std::uint32_t destinationStride);
 bool GlideWithinDecodeCap(std::uint64_t width, std::uint64_t height);
 

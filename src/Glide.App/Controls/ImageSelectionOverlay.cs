@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using Glide.App.Services;
 
 namespace Glide.App.Controls;
 
@@ -30,10 +31,18 @@ public sealed class ImageSelectionOverlay : Control
         base.Render(context);
         if (_selection is not { } selection || selection.Width <= 0 || selection.Height <= 0) return;
 
-        context.FillRectangle(_selectionFill, selection);
-        var scaling = TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0;
-        var line = Math.Max(0.7, 1.0 / Math.Max(1.0, scaling));
-        context.DrawRectangle(null, new Pen(_selectionStroke, line), selection);
+        // 5.2.9: a paint failure ends Glide (it leaves through the window procedure); skip this frame's rectangle instead.
+        try
+        {
+            context.FillRectangle(_selectionFill, selection);
+            var scaling = TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0;
+            var line = Math.Max(0.7, 1.0 / Math.Max(1.0, scaling));
+            context.DrawRectangle(null, new Pen(_selectionStroke, line), selection);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            RenderGuard.Note(ex, "ImageSelectionOverlay.Render");
+        }
     }
 
     private void EnsureAccent(Color color)

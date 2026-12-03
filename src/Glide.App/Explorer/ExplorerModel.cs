@@ -379,7 +379,8 @@ internal static class ExplorerModel
         return $"{mb / 1024d:0.##} GB";
     }
 
-    public static string FormatDate(DateTime value) => value.ToString("g", System.Globalization.CultureInfo.CurrentCulture);
+    /// <summary>5.2.9: never throws (a calendar with a short range, such as Um Al-Qura, cannot show 1601-01-01): <see cref="SafeDateFormat"/>.</summary>
+    public static string FormatDate(DateTime value) => SafeDateFormat.Format(value, "g", System.Globalization.CultureInfo.CurrentCulture);
 }
 
 /// <summary>

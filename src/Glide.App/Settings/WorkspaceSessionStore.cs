@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using Glide.Core.Workspace;
 using Glide.Core;
 
@@ -203,24 +204,37 @@ public static class WorkspaceSessionStore
 
     public static (IReadOnlyList<TabState> Tabs, int ActiveIndex)? Load()
     {
+        string path;
+        try { path = SessionPath; }
+        catch { return null; }
+        return Load(path);
+    }
+
+    /// <summary>
+    /// Reads a session file (the last session, or the copy a safe start set aside). Missing, unreadable or newer-schema file: null.
+    /// 5.2.9: every value of a hand-edited or truncated file is checked: a null tab list or tab, a missing path, an unknown tab
+    /// kind, Explorer history that is null, empty or has an index out of range, a picture view with NaN or huge values; a damaged
+    /// tab is dropped (or loses only the damaged part), never the whole session.
+    /// </summary>
+    internal static (IReadOnlyList<TabState> Tabs, int ActiveIndex)? Load(string path)
+    {
         if (GlidePerformanceTrace.Enabled) GlidePerformanceTrace.Mark("workspace_session_read_start");
         try
         {
-            var path = SessionPath;
             if (!File.Exists(path)) return null;
-            var doc = JsonSerializer.Deserialize(File.ReadAllText(path), AppJsonContext.Default.SessionDocument);
+            var json = File.ReadAllText(path);
+            SessionDocument? doc;
+            try { doc = JsonSerializer.Deserialize(json, AppJsonContext.Default.SessionDocument); }
+            catch (JsonException) { doc = SalvageDocument(json); }
             if (doc is null || doc.Schema != SchemaVersion) return null;
             var tabs = new List<TabState>();
             var restoredActiveIndex = -1;
             foreach (var item in doc.Tabs ?? new())
             {
-                TabState? restored = null;
-                if (string.Equals(item.Kind, "Home", StringComparison.OrdinalIgnoreCase))
-                    restored = new HomeTabState(Guid.NewGuid());
-                else if (string.Equals(item.Kind, "Image", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(item.Path))
-                    restored = new ImageTabState(Guid.NewGuid(), Path.GetFullPath(item.Path)) { ViewState = item.ImageView };
-                else if (string.Equals(item.Kind, "Browser", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(item.Path))
-                    restored = new BrowserTabState(Guid.NewGuid(), Path.GetFullPath(item.Path)) { Navigation = item.BrowserNavigation, View = RestoredView(item) };
+                if (item is null) continue;
+                TabState? restored;
+                try { restored = RestoreTab(item); }
+                catch { restored = null; /* a damaged entry only loses that tab, never the session */ }
 
                 if (restored is null) continue;
                 tabs.Add(restored);
@@ -232,6 +246,98 @@ public static class WorkspaceSessionStore
             return (tabs, restoredActiveIndex);
         }
         catch { if (GlidePerformanceTrace.Enabled) GlidePerformanceTrace.Mark("workspace_session_read_failed"); return null; }
+    }
+
+    /// <summary>
+    /// 5.2.9: a value of the wrong kind in one tab (a string where a number belongs, an object where a list belongs) makes the whole
+    /// document unreadable; read the tabs one by one instead, so only that tab is lost. Null when the text is not a JSON object.
+    /// </summary>
+    private static SessionDocument? SalvageDocument(string json)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind != JsonValueKind.Object) return null;
+            if (AppJsonContext.Default.GetTypeInfo(typeof(SessionTab)) is not JsonTypeInfo<SessionTab> tabInfo) return null;
+            var salvaged = new SessionDocument();
+            foreach (var property in document.RootElement.EnumerateObject())
+            {
+                var value = property.Value;
+                if (string.Equals(property.Name, nameof(SessionDocument.Schema), StringComparison.OrdinalIgnoreCase))
+                    salvaged.Schema = value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var schema) ? schema : -1;
+                else if (string.Equals(property.Name, nameof(SessionDocument.ActiveIndex), StringComparison.OrdinalIgnoreCase))
+                    salvaged.ActiveIndex = value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var active) ? active : 0;
+                else if (string.Equals(property.Name, nameof(SessionDocument.Tabs), StringComparison.OrdinalIgnoreCase) && value.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var element in value.EnumerateArray())
+                    {
+                        try { if (element.Deserialize(tabInfo) is { } tab) salvaged.Tabs.Add(tab); }
+                        catch { /* only this tab is lost */ }
+                    }
+                }
+            }
+            return salvaged;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>One tab of the session file, or null for a tab that cannot be restored (unknown kind, no path).</summary>
+    private static TabState? RestoreTab(SessionTab item)
+    {
+        if (string.Equals(item.Kind, "Home", StringComparison.OrdinalIgnoreCase))
+            return new HomeTabState(Guid.NewGuid());
+        if (string.IsNullOrWhiteSpace(item.Path)) return null;
+        if (string.Equals(item.Kind, "Image", StringComparison.OrdinalIgnoreCase))
+            return new ImageTabState(Guid.NewGuid(), Path.GetFullPath(item.Path)) { ViewState = SafeImageView(item.ImageView) };
+        if (string.Equals(item.Kind, "Browser", StringComparison.OrdinalIgnoreCase))
+            return new BrowserTabState(Guid.NewGuid(), Path.GetFullPath(item.Path)) { Navigation = SafeNavigation(item.BrowserNavigation), View = RestoredView(item) };
+        return null; // a kind this version does not know
+    }
+
+    /// <summary>Most Explorer history entries a restored tab keeps (as a backup import allows).</summary>
+    internal const int MaxNavigationEntries = 256;
+
+    /// <summary>
+    /// 5.2.9: Explorer history from the session file, repaired: none when its list is null or empty (<c>"BrowserNavigation":{"Index":0}</c>
+    /// or <c>"History":null</c> deserialise to a null list) or too long; an index out of range is clamped; too many highlights are dropped.
+    /// </summary>
+    internal static BrowserNavigationState? SafeNavigation(BrowserNavigationState? navigation)
+    {
+        if (navigation is null || navigation.History is not { Count: > 0 } history || history.Count > MaxNavigationEntries) return null;
+        var highlights = navigation.Highlights is { Count: <= MaxNavigationEntries } kept ? kept : null;
+        return navigation with { Index = Math.Clamp(navigation.Index, 0, history.Count - 1), Highlights = highlights };
+    }
+
+    /// <summary>5.2.9: a restored picture view only when every number in it is usable (NaN or huge values: no view, the picture fits).</summary>
+    internal static ImageTabViewState? SafeImageView(ImageTabViewState? view)
+    {
+        const double MaxPan = 10_000_000;
+        if (view is null || view.Mode is null) return null;
+        if (!double.IsFinite(view.Zoom) || view.Zoom <= 0 || !double.IsFinite(view.PanX) || !double.IsFinite(view.PanY)) return null;
+        return Math.Abs(view.PanX) <= MaxPan && Math.Abs(view.PanY) <= MaxPan ? view : null;
+    }
+
+    /// <summary>The copy of the last session that a safe start sets aside (<see cref="SetAsideForSafeStart"/>).</summary>
+    internal const string SafeStartFileName = "glide.workspace-session.safe-start.json";
+
+    internal static string SafeStartPathIn(string settingsDirectory) => Path.Combine(settingsDirectory, SafeStartFileName);
+
+    /// <summary>
+    /// 5.2.9 (start-up crash-loop breaker): copies the last session to <see cref="SafeStartFileName"/> next to it before a safe start
+    /// opens the Welcome tab instead, so "Restore tabs" can bring it back (<see cref="Load(string)"/>). Returns the copy's path, or null
+    /// when there is no session or it could not be copied. Never throws.
+    /// </summary>
+    internal static string? SetAsideForSafeStart()
+    {
+        try
+        {
+            var path = SessionPath;
+            if (!File.Exists(path)) return null;
+            var copy = SafeStartPathIn(Path.GetDirectoryName(path)!);
+            File.Copy(path, copy, overwrite: true);
+            return copy;
+        }
+        catch { return null; }
     }
 
     private static BrowserTabViewState? RestoredView(SessionTab item)

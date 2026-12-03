@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
+using Glide.App.Services;
 using System.Runtime.InteropServices;
 
 namespace Glide.App.Printing;
@@ -77,8 +78,17 @@ public sealed class PrintPreviewControl : Control
     public override void Render(DrawingContext context)
     {
         base.Render(context);
-        RenderPage(context);
-        DrawBusyBadge(context);
+        // 5.2.9: a paint failure ends Glide (it leaves through the window procedure), e.g. a preview bitmap disposed while a
+        // new one is made; skip this frame's preview instead. The clip and transform scopes unwind through the catch.
+        try
+        {
+            RenderPage(context);
+            DrawBusyBadge(context);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            RenderGuard.Note(ex, "PrintPreviewControl.Render");
+        }
     }
 
     private void DrawBusyBadge(DrawingContext context)
