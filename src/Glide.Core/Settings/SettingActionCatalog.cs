@@ -31,7 +31,7 @@ public static class SettingActionCatalog
         ["windows.alwaysOnTopMode"] = ["Soft", "Hard"],
         ["fullscreen.exitBehavior"] = ["Restore size and location", "Maximized", "Minimized"],
         ["fullscreen.hideCursorMode"] = ["After a delay", "Always while over the picture"],
-        ["view.defaultMode"] = ["Fit image", "Fit width", "Fit height", "Fit to window", "100%"],
+        ["view.defaultMode"] = ["Remember last used", "Fit image", "Fit width", "Fit height", "Fit to window", "100%"],
         ["mouse.leftWindowDrag"] = ["Smart (normal window only)", "Never move window", "Allow move when maximized"],
         ["mouse.rightDragPan"] = ["Smart (pan image / move window)", "Pan image only", "Move window", "Do nothing"],
         ["performance.interactivePanQuality"] = ["Fast", "Balanced", "Full quality"],

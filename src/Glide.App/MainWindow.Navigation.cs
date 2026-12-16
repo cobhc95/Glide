@@ -1576,6 +1576,8 @@ public partial class MainWindow
 
     private void ShowImageSurface()
     {
+        // Folder handles: an image tab does not need the Explorer folder watcher (it would block deleting that folder).
+        _explorerFolderWatch?.Stop();
         HideExplorerSurface();
         HomeHost.IsVisible = false;
         WarmOpenTransitionHost.IsVisible = false;
@@ -1689,6 +1691,9 @@ public partial class MainWindow
 
     private void ShowHomeSurface()
     {
+        // No picture or folder is shown: let go of every watched folder so the user can delete or move it.
+        _folderWatch?.Stop();
+        _explorerFolderWatch?.Stop();
         _gifPlayer?.Stop();
         AdvanceWorkspaceEpoch();
         HideExplorerSurface();
@@ -1804,6 +1809,8 @@ public partial class MainWindow
 
     private void ShowBrowserSurface()
     {
+        // The Explorer tab watches its own folder; the previous picture's folder must be released.
+        _folderWatch?.Stop();
         AdvanceWorkspaceEpoch();
         EnsureBrowserSurface();
         _presentedPath = null;

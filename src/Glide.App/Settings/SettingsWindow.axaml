@@ -218,7 +218,7 @@
           </controls:SettingsCard>
             <controls:SettingsCard CardId="appearance-zoom-fit" Title="Zoom and fit" Subtitle="How new images fit the window and how zoom behaves" Icon="Fit" IsExpanded="False">
               <StackPanel Classes="settingsCardBody" Spacing="10">
-                <Grid ColumnDefinitions="260,210,*" Margin="6,0,0,0"><TextBlock Text="Default view for new images" VerticalAlignment="Center"/><ComboBox x:Name="DefaultViewCombo" Grid.Column="1" Width="210"><ComboBoxItem Content="Fit image"/><ComboBoxItem Content="Fit width"/><ComboBoxItem Content="Fit height"/><ComboBoxItem Content="Fit to window"/><ComboBoxItem Content="100%"/></ComboBox></Grid>
+                <Grid ColumnDefinitions="260,210,*" Margin="6,0,0,0"><TextBlock Text="Default view for new images" VerticalAlignment="Center"/><ComboBox x:Name="DefaultViewCombo" Grid.Column="1" Width="210"><ComboBoxItem Content="Remember last used"/><ComboBoxItem Content="Fit image"/><ComboBoxItem Content="Fit width"/><ComboBoxItem Content="Fit height"/><ComboBoxItem Content="Fit to window"/><ComboBoxItem Content="100%"/></ComboBox></Grid>
                 <CheckBox x:Name="UpscaleSmallImagesCheck" Content="Allow upscale when fitting small images to window" ToolTip.Tip="When enabled, images smaller than the viewport will scale up to fill space in Fit Image / Fit Width / Fit Height modes."/>
                 <CheckBox x:Name="PointerZoomCheck" Content="Zoom around mouse pointer"/>
                 <Grid ColumnDefinitions="260,150,*" Margin="6,0,0,0"><TextBlock Text="Viewport zoom step (%)" VerticalAlignment="Center"/><NumericUpDown x:Name="ViewportZoomStepBox" Grid.Column="1" Minimum="1" Maximum="100"/></Grid>

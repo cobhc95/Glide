@@ -145,7 +145,7 @@ public static class SettingsStore
     private static readonly FirstFramePolicy DefaultFirstFramePolicy = new(
         ReuseSingleInstance: true,
         ExternalOpenBehavior: "Open in new tab",
-        DefaultViewMode: "Fit image",
+        DefaultViewMode: "Remember last used",
         InitialImageQuality: "Maximum quality",
         AdaptiveFastPreview: true,
         RapidPreviewLongestSide: 2400,
@@ -230,7 +230,7 @@ public static class SettingsStore
         var quality = S(root, nameof(GlideSettingsState.InitialImageQuality), d.InitialImageQuality);
         if (quality is not (SettingChoiceNames.MaximumSpeed or SettingChoiceNames.Balanced or SettingChoiceNames.MaximumQuality)) quality = d.InitialImageQuality;
         var viewMode = S(root, nameof(GlideSettingsState.DefaultViewMode), d.DefaultViewMode);
-        if (viewMode is not ("Fit image" or "Fit width" or "Fit height" or "Fit to window" or "100%")) viewMode = d.DefaultViewMode;
+        if (viewMode is not ("Remember last used" or "Fit image" or "Fit width" or "Fit height" or "Fit to window" or "100%")) viewMode = d.DefaultViewMode;
         var externalOpen = S(root, nameof(GlideSettingsState.ExternalOpenBehavior), d.ExternalOpenBehavior);
         if (externalOpen is not ("Open in new tab" or "Open new window" or "Overwrite existing tab")) externalOpen = d.ExternalOpenBehavior;
 

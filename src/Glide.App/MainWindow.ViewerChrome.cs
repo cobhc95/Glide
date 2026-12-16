@@ -95,13 +95,29 @@ public partial class MainWindow
         if (!string.Equals(scope, "This session and future sessions", StringComparison.OrdinalIgnoreCase))
             return;
 
+        // "Remember last used": the chosen mode is kept as LastViewMode and the default setting stays as the user set it.
+        if (string.Equals(_settings.DefaultViewMode, RememberLastViewMode, StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.Equals(_settings.LastViewMode, viewMode, StringComparison.OrdinalIgnoreCase)) return;
+            _settings.LastViewMode = viewMode;
+            SaveSettingsAndPublish();
+            return;
+        }
+
         if (string.Equals(_settings.DefaultViewMode, viewMode, StringComparison.OrdinalIgnoreCase)) return;
         _settings.DefaultViewMode = viewMode;
         SaveSettingsAndPublish();
     }
 
-    private string EffectiveDefaultViewMode() =>
-        string.IsNullOrWhiteSpace(_sessionDefaultViewMode) ? _settings.DefaultViewMode : _sessionDefaultViewMode;
+    private const string RememberLastViewMode = "Remember last used";
+
+    private string EffectiveDefaultViewMode()
+    {
+        if (!string.IsNullOrWhiteSpace(_sessionDefaultViewMode)) return _sessionDefaultViewMode;
+        if (!string.Equals(_settings.DefaultViewMode, RememberLastViewMode, StringComparison.OrdinalIgnoreCase)) return _settings.DefaultViewMode;
+        return string.IsNullOrWhiteSpace(_settings.LastViewMode) || string.Equals(_settings.LastViewMode, RememberLastViewMode, StringComparison.OrdinalIgnoreCase)
+            ? "Fit to window" : _settings.LastViewMode;
+    }
 
     private void ZoomInClicked(object? sender, RoutedEventArgs e) => Viewport.ZoomStep(true);
     private void ZoomOutClicked(object? sender, RoutedEventArgs e) => Viewport.ZoomStep(false);

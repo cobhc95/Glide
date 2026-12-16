@@ -6,6 +6,14 @@ hyphenated follow-up corrections (for example `4.2.0-1`).
 
 ## [Unreleased]
 
+## [5.2.10] - 2026-12-16
+
+### Fixed
+- A picture's folder could not be deleted or moved while Glide was still showing another tab, an Explorer tab, or the Welcome page: Glide kept watching the folder of the last picture it had shown, and Windows does not let a watched folder be deleted. Glide now lets go of the picture's folder when an Explorer tab or the Welcome page is shown, and of the Explorer folder when a picture is shown.
+
+### Changed
+- **Default view for new images** has a new choice, **Remember last used**, which is now the default: the fit mode you choose last (Fit image, Fit width, Fit height, Fit to window or 100%, from the status bar, a hotkey or a menu) is used for the pictures you open next, also after Glide is restarted. Until you choose one, pictures open in **Fit to window**. A fixed default you already set in Settings is kept.
+
 ## [5.2.9] - 2026-12-03
 
 ### Fixed

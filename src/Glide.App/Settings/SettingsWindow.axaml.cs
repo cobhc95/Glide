@@ -776,7 +776,7 @@ public partial class SettingsWindow : Window
         state.FullscreenXClosesApp = string.Equals(state.CaptionFullscreenCloseAction, "Close Glide", StringComparison.OrdinalIgnoreCase);
         state.AlwaysOnTopMode = SelectedText(AlwaysOnTopModeCombo, "Soft");
         state.FullscreenExitBehavior = SelectedText(FullscreenExitBehaviorCombo, "Restore size and location");
-        state.DefaultViewMode = SelectedText(DefaultViewCombo, "Fit image");
+        state.DefaultViewMode = SelectedText(DefaultViewCombo, "Remember last used");
         state.ViewportZoomStepPercent = Glide.Core.ZoomStepPolicy.Clamp((int)(ViewportZoomStepBox.Value ?? Glide.Core.ZoomStepPolicy.DefaultStepPercent));
         foreach (var (area, box) in TooltipDelayBoxes())
             Glide.Core.Settings.TooltipAreas.SetDelayMs(state, area.Id, (int)(box.Value ?? area.DefaultMs));

@@ -266,7 +266,9 @@ public sealed record GlideSettingsState
     // What F11/Escape/fullscreen toggle should do when leaving fullscreen.
     // Default restores the exact pre-fullscreen normal placement/state captured on entry.
     public string FullscreenExitBehavior { get; set; } = "Restore size and location";
-    public string DefaultViewMode { get; set; } = "Fit image";
+    public string DefaultViewMode { get; set; } = "Remember last used";
+    // The fit mode the user last chose; used when DefaultViewMode is "Remember last used". Fit to window out of the box.
+    public string LastViewMode { get; set; } = "Fit to window";
     // Play animated GIFs in the main viewer (the first frame is always shown immediately).
     public bool AnimateGifs { get; set; } = true;
     // How the status bar Fit Width/Fit Height controls propagate the chosen fit mode: only the
