@@ -344,6 +344,14 @@ public partial class MainWindow
             return;
         }
 
+        // A scroll key with nothing to scroll (or on Explorer / Home) stays unhandled, so lists keep their arrow keys.
+        if (command is GlideCommand.ScrollUp or GlideCommand.ScrollDown or GlideCommand.ScrollLeft or GlideCommand.ScrollRight &&
+            (!IsActionAvailableHere(action, "hotkey") || !Viewport.CanScroll(command is GlideCommand.ScrollLeft or GlideCommand.ScrollRight)))
+        {
+            NotifyActionRouted(action, "hotkey");
+            return;
+        }
+
         _diagnostics.Write("input", "command", new { command = command.ToString(), shortcut });
         // Mark the key handled before awaiting: an async command must not let the same key bubble on.
         e.Handled = true;
@@ -936,6 +944,11 @@ public partial class MainWindow
         actions[GlideCommand.GifNextFrame] = () => StepFrameOrPageAsync(1);
         actions[GlideCommand.PdfPreviousPage] = () => StepPdfPageAsync(-1);
         actions[GlideCommand.PdfNextPage] = () => StepPdfPageAsync(1);
+        actions[GlideCommand.OpenWithDialog] = () => { if (!string.IsNullOrWhiteSpace(_currentPath)) ExplorerOpenWith(_currentPath); return Task.CompletedTask; };
+        actions[GlideCommand.ScrollUp] = () => { Viewport.PanByWheel(1, horizontal: false); return Task.CompletedTask; };
+        actions[GlideCommand.ScrollDown] = () => { Viewport.PanByWheel(-1, horizontal: false); return Task.CompletedTask; };
+        actions[GlideCommand.ScrollLeft] = () => { Viewport.PanByWheel(1, horizontal: true); return Task.CompletedTask; };
+        actions[GlideCommand.ScrollRight] = () => { Viewport.PanByWheel(-1, horizontal: true); return Task.CompletedTask; };
         actions[GlideCommand.ToggleStatusSurface] = () => { ToggleStatusSurfaceCommand(); return Task.CompletedTask; };
         // 5.0.x registry: features that were reachable only from a button, menu item or gesture now have a
         // command (and therefore a hotkey row, a gesture entry and Settings search) of their own.

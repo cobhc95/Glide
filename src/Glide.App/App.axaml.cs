@@ -191,6 +191,7 @@ public partial class App : Application
         ToolTipGuard.Register();
         DialogEscape.Register();
         PopupCursorGuard.Register();
+        MenuScrollArrowGuard.Register();
     }
 
     public override void OnFrameworkInitializationCompleted()

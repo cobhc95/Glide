@@ -776,11 +776,24 @@ public sealed class ImageViewport : Control
     internal void PanByWheel(double deltaY, bool horizontal)
     {
         if (Bitmap is null || !CanPanImage()) return;
+        var step = deltaY * 80;
+        PanBy(horizontal ? new Vector(step, 0) : new Vector(0, step));
+    }
+
+    /// <summary>True when the picture is larger than the view along that axis, so there is something to scroll.</summary>
+    internal bool CanScroll(bool horizontal)
+    {
+        if (Bitmap is null) return false;
+        var display = GetDisplayImageSize(CoordinateImageSize);
+        return horizontal ? display.Width * GetScale() > ViewWidth + 0.5 : display.Height * GetScale() > ViewHeight + 0.5;
+    }
+
+    private void PanBy(Vector offset)
+    {
         var presentationScale = GetScale();
         _fitMode = FitMode.Manual;
         _zoom = presentationScale;
-        var step = deltaY * 80;
-        _pan = ClampPan(_pan + (horizontal ? new Vector(step, 0) : new Vector(0, step)));
+        _pan = ClampPan(_pan + offset);
         RequestCleanRedraw();
         if (_selectionImage is not null) InvalidateSelectionOverlay();
         RaiseViewChanged();
@@ -1210,71 +1223,132 @@ public sealed class ImageViewport : Control
         // Any wheel turn while the right button is held is a right+wheel gesture: the release that
         // ends it is never a right click (no context menu), on the image or on the background.
         if (rightHeld) _rightWheelConsumed = true;
-        // Held-key row, Shift/Alt "as wheel" fallback, slideshow and right-held overrides: GestureResolver.WheelAction.
-        var slot = GestureResolver.WheelSlot(IsFullscreen, ctrl, shift, alt);
-        var configured = GestureResolver.WheelAction(ResolveGesture, IsFullscreen, ctrl, shift, alt, SlideshowActive, rightHeld);
-        if (!string.Equals(configured, GestureCatalog.Default, StringComparison.OrdinalIgnoreCase))
+        var position = e.GetPosition(this);
+        var delta = e.Delta.Y;
+        var fractional = IsFractional(e.Delta.X) || IsFractional(e.Delta.Y);
+        // Windows delivers a touchpad pinch as Ctrl + fine-grained wheel without the Ctrl key being down.
+        if (ctrl && !shift && !alt && fractional && !PhysicalCtrlDown())
         {
-            var position = e.GetPosition(this);
-            if (configured == GestureCatalog.ZoomWheel || configured == GestureCatalog.ZoomWheelReversed)
+            var pinchSlot = IsFullscreen ? "touchpad.fullscreenPinch" : "touchpad.windowedPinch";
+            var pinch = ResolveGesture(pinchSlot);
+            if (pinch == GestureCatalog.Default) ZoomBy(Math.Pow(WheelZoomFactor, delta), position);
+            else RunWheelAction(pinch, delta, position, pinchSlot);
+            e.Handled = true;
+            return;
+        }
+        // Two-finger swipe (fine-grained or sideways deltas, no key or button held).
+        if (!ctrl && !shift && !alt && !rightHeld && (fractional || e.Delta.X != 0))
+        {
+            var sideways = Math.Abs(e.Delta.X) > Math.Abs(e.Delta.Y);
+            var swipeSlot = (IsFullscreen ? "touchpad.fullscreen" : "touchpad.windowed") + (sideways ? "SwipeHorizontal" : "SwipeVertical");
+            var swipe = ResolveGesture(swipeSlot);
+            if (sideways) delta = e.Delta.X;
+            if (swipe != GestureCatalog.Default)
             {
-                var reverse = configured == GestureCatalog.ZoomWheelReversed;
-                var wheelZoomIn = e.Delta.Y > 0;
-                if (InvertWheelDirection) wheelZoomIn = !wheelZoomIn;
-                if (reverse) wheelZoomIn = !wheelZoomIn;
-                ZoomBy(wheelZoomIn ? WheelZoomFactor : 1 / WheelZoomFactor, position);
+                if (RunWheelAction(swipe, delta, position, swipeSlot)) { e.Handled = true; return; }
+            }
+            else if (CanPanImage())
+            {
+                PanBy(e.Delta * 80);
                 e.Handled = true;
                 return;
             }
-            if (configured == GestureCatalog.BrowseWheel || configured == GestureCatalog.BrowseWheelReversed)
+            else if (sideways)
             {
-                WheelBrowseRequested?.Invoke(this, WheelNavigationStep(e.Delta.Y, InvertWheelDirection ^ (configured == GestureCatalog.BrowseWheelReversed)));
-                e.Handled = true;
-                return;
-            }
-            if (configured == GestureCatalog.Nothing) { e.Handled = true; return; }
-            if (configured == GestureCatalog.PanWheel || configured == GestureCatalog.PanWheelHorizontal)
-            {
-                PanByWheel(e.Delta.Y, horizontal: configured == GestureCatalog.PanWheelHorizontal);
-                e.Handled = true;
-                return;
-            }
-            if (configured is GestureCatalog.JumpWheel or GestureCatalog.FolderWheel or GestureCatalog.RotateWheel or GestureCatalog.TabWheel)
-            {
-                GestureActionRequested?.Invoke(this, new GestureActionRequestedEventArgs(configured, position, WheelNavigationStep(e.Delta.Y, InvertWheelDirection), slot));
-                e.Handled = true;
-                return;
-            }
-            if (configured == GestureCatalog.ZoomIn || configured == GestureCatalog.ZoomOut)
-            {
-                var configuredZoomIn = configured == GestureCatalog.ZoomIn;
-                ZoomBy(configuredZoomIn ? WheelZoomFactor : 1 / WheelZoomFactor, position);
-                e.Handled = true;
-                return;
-            }
-            if (DispatchGestureAction(configured, position))
-            {
+                RunWheelAction(GestureCatalog.BrowseWheel, delta, position, swipeSlot);
                 e.Handled = true;
                 return;
             }
         }
-
-        var direction = WheelNavigationStep(e.Delta.Y, InvertWheelDirection);
-
-        var shouldZoom = WindowedWheelZoom || (ctrl && CtrlWheelZoomEnabled);
-        if (!shouldZoom)
+        // Held-key row, Shift/Alt "as wheel" fallback, slideshow and right-held overrides: GestureResolver.WheelAction.
+        var slot = GestureResolver.WheelSlot(IsFullscreen, ctrl, shift, alt);
+        var configured = GestureResolver.WheelAction(ResolveGesture, IsFullscreen, ctrl, shift, alt, SlideshowActive, rightHeld);
+        if (!string.Equals(configured, GestureCatalog.Default, StringComparison.OrdinalIgnoreCase) &&
+            RunWheelAction(configured, delta, position, slot))
         {
-            WheelBrowseRequested?.Invoke(this, direction);
             e.Handled = true;
             return;
         }
 
-        var zoomIn = e.Delta.Y > 0;
-        if (InvertWheelDirection) zoomIn = !zoomIn;
-        var factor = zoomIn ? WheelZoomFactor : 1 / WheelZoomFactor;
-        ZoomBy(factor, e.GetPosition(this));
+        var shouldZoom = WindowedWheelZoom || (ctrl && CtrlWheelZoomEnabled);
+        if (!shouldZoom)
+        {
+            var notch = TakeWheelNotch(delta);
+            if (notch != 0) WheelBrowseRequested?.Invoke(this, WheelNavigationStep(notch, InvertWheelDirection));
+            e.Handled = true;
+            return;
+        }
+
+        ZoomByWheel(delta, InvertWheelDirection, position);
         e.Handled = true;
     }
+
+    /// <summary>Runs the action bound to a wheel-like input; false when it is not one the viewport can run.</summary>
+    private bool RunWheelAction(string configured, double delta, Point position, string slot)
+    {
+        if (delta == 0) return true;
+        if (configured == GestureCatalog.ZoomWheel || configured == GestureCatalog.ZoomWheelReversed)
+        {
+            ZoomByWheel(delta, InvertWheelDirection ^ (configured == GestureCatalog.ZoomWheelReversed), position);
+            return true;
+        }
+        if (configured == GestureCatalog.Nothing) return true;
+        if (configured == GestureCatalog.PanWheel || configured == GestureCatalog.PanWheelHorizontal)
+        {
+            PanByWheel(delta, horizontal: configured == GestureCatalog.PanWheelHorizontal);
+            return true;
+        }
+        if (configured == GestureCatalog.ZoomIn || configured == GestureCatalog.ZoomOut)
+        {
+            var factor = Math.Pow(WheelZoomFactor, Math.Min(1, Math.Abs(delta)));
+            ZoomBy(configured == GestureCatalog.ZoomIn ? factor : 1 / factor, position);
+            return true;
+        }
+        // Everything else is one step per wheel notch; a touchpad's small deltas add up to a notch first.
+        var notch = TakeWheelNotch(delta);
+        if (notch == 0) return true;
+        if (configured == GestureCatalog.BrowseWheel || configured == GestureCatalog.BrowseWheelReversed)
+        {
+            WheelBrowseRequested?.Invoke(this, WheelNavigationStep(notch, InvertWheelDirection ^ (configured == GestureCatalog.BrowseWheelReversed)));
+            return true;
+        }
+        if (configured is GestureCatalog.JumpWheel or GestureCatalog.FolderWheel or GestureCatalog.RotateWheel or GestureCatalog.TabWheel)
+        {
+            GestureActionRequested?.Invoke(this, new GestureActionRequestedEventArgs(configured, position, WheelNavigationStep(notch, InvertWheelDirection), slot));
+            return true;
+        }
+        return DispatchGestureAction(configured, position);
+    }
+
+    /// <summary>Zoom proportional to the delta: one mouse notch is one step, a touchpad's fraction is a fraction of it.</summary>
+    private void ZoomByWheel(double delta, bool invert, Point position)
+    {
+        if (delta == 0) return;
+        var factor = Math.Pow(WheelZoomFactor, Math.Min(1, Math.Abs(delta)));
+        ZoomBy((delta > 0) != invert ? factor : 1 / factor, position);
+    }
+
+    private double _wheelRemainder;
+    private long _wheelRemainderTicks;
+
+    private int TakeWheelNotch(double delta)
+    {
+        var now = Environment.TickCount64;
+        if (now - _wheelRemainderTicks > 400 || Math.Sign(delta) != Math.Sign(_wheelRemainder)) _wheelRemainder = 0;
+        _wheelRemainderTicks = now;
+        _wheelRemainder += delta;
+        if (Math.Abs(_wheelRemainder) < 0.999) return 0;
+        var notch = Math.Sign(_wheelRemainder);
+        _wheelRemainder = 0;
+        return notch;
+    }
+
+    private static bool IsFractional(double value) => Math.Abs(value - Math.Round(value)) > 0.001;
+
+    private static bool PhysicalCtrlDown() => OperatingSystem.IsWindows() && GetKeyState(0x11) < 0;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern short GetKeyState(int virtualKey);
 
     private static (bool Left, bool Right, bool Middle) ReadPressedButtons(PointerPoint point)
     {

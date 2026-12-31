@@ -6,6 +6,18 @@ hyphenated follow-up corrections (for example `4.2.0-1`).
 
 ## [Unreleased]
 
+## [5.2.11] - 2026-12-31
+
+### Added
+- Laptop touchpad gestures in the picture view: a two-finger swipe scrolls a zoomed picture (otherwise it works like the wheel, one picture per notch of movement), a sideways swipe on a fitted picture goes to the previous / next picture, and pinch zooms smoothly. All three can be reassigned for windowed and fullscreen in Settings > Mouse & keyboard.
+- Right-click > File > "Open with…" opens the Windows program chooser for the current picture (also assignable to a hotkey).
+- Up / Down arrows scroll a zoomed picture. New rebindable actions: Scroll up, Scroll down, Scroll left, Scroll right.
+
+### Fixed
+- Menus no longer flicker or show an empty strip at the bottom at some display scalings (seen in right-click > File).
+- "Continue to nearby folder?": ticking the box and declining was forgotten. The buttons are now "Stay here" / "Continue" and either answer is remembered ("Stay here" turns off "Continue into nearby folder branches" in Settings).
+- "Unsaved settings changes": "Don't remind me again" was forgotten with "Apply and close"; Glide now applies without asking from then on.
+
 ## [5.2.10] - 2026-12-16
 
 ### Fixed

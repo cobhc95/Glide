@@ -817,13 +817,14 @@ public partial class MainWindow
         };
         // With tags on, the tag sidebar is reachable from the picture's menu too (after Rename).
         if (BuildTagSidebarMenuItem() is { } tagSidebarItem) fileItems.Insert(3, tagSidebarItem);
+        fileItems.Add(Separator());
+        fileItems.Add(Item("Open with…", GlideCommand.OpenWithDialog, hasFile, "OpenWith"));
         if (!string.IsNullOrWhiteSpace(_settings.ExternalProgram1) || !string.IsNullOrWhiteSpace(_settings.ExternalProgram2) || !string.IsNullOrWhiteSpace(_settings.ExternalProgram3))
         {
             var externalItems = new List<MenuItem>();
             if (!string.IsNullOrWhiteSpace(_settings.ExternalProgram1)) externalItems.Add(Item(Path.GetFileNameWithoutExtension(_settings.ExternalProgram1), GlideCommand.ExternalProgram1, hasFile, "OpenWith"));
             if (!string.IsNullOrWhiteSpace(_settings.ExternalProgram2)) externalItems.Add(Item(Path.GetFileNameWithoutExtension(_settings.ExternalProgram2), GlideCommand.ExternalProgram2, hasFile, "OpenWith"));
             if (!string.IsNullOrWhiteSpace(_settings.ExternalProgram3)) externalItems.Add(Item(Path.GetFileNameWithoutExtension(_settings.ExternalProgram3), GlideCommand.ExternalProgram3, hasFile, "OpenWith"));
-            fileItems.Add(Separator());
             fileItems.Add(Group("Open with configured program", "OpenWith", externalItems.Cast<object>().ToArray()));
         }
         items.Add(Group("File", "File", fileItems.ToArray()));

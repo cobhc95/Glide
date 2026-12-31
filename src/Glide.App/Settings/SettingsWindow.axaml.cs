@@ -783,6 +783,7 @@ public partial class SettingsWindow : Window
         state.FullscreenHideCursorDelaySeconds = Glide.Core.FullscreenCursorAutoHide.ClampDelaySeconds((double)(FullscreenHideCursorDelayBox.Value ?? 2m));
         state.HideCursorMode = SelectedText(HideCursorModeCombo, "After a delay");
         state.EscWindowedRememberedChoice = _escRememberedChoice;
+        state.UnsavedSettingsRememberedChoice = state.ConfirmDiscardSettingsChanges ? "Ask" : _committed.UnsavedSettingsRememberedChoice;
 
         state.LeftWindowDragBehavior = SelectedText(LeftWindowDragBehaviorCombo, "Smart (normal window only)");
         state.RightDragBehavior = SelectedText(RightDragBehaviorCombo, "Smart (pan image / move window)");
@@ -2516,7 +2517,7 @@ public partial class SettingsWindow : Window
     private async void CancelClicked(object? sender, RoutedEventArgs e)
     {
         var changes = GetNetChanges();
-        if (changes.Count > 0 && _committed.ConfirmDiscardSettingsChanges)
+        if (changes.Count > 0 && AsksOrAppliesUnsaved)
         {
             var choice = await ConfirmUnsavedChangesAsync(changes);
             if (choice == UnsavedSettingsChoice.KeepEditing) return;
@@ -2566,7 +2567,7 @@ public partial class SettingsWindow : Window
         }
 
         e.Cancel = true;
-        if (_committed.ConfirmDiscardSettingsChanges)
+        if (AsksOrAppliesUnsaved)
         {
             var choice = await ConfirmUnsavedChangesAsync(changes);
             if (choice == UnsavedSettingsChoice.KeepEditing) return;
@@ -2584,6 +2585,9 @@ public partial class SettingsWindow : Window
     /// <summary>What to do with unapplied changes when Settings is cancelled or closed.</summary>
     public enum UnsavedSettingsChoice { KeepEditing, Discard, Apply }
 
+    private bool AsksOrAppliesUnsaved => _committed.ConfirmDiscardSettingsChanges ||
+        string.Equals(_committed.UnsavedSettingsRememberedChoice, "Apply", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Test hook: answers the unsaved-changes prompt instead of showing the dialog.</summary>
     internal Func<IReadOnlyList<SettingChange>, UnsavedSettingsChoice>? UnsavedChangesPromptForTests { get; set; }
 
@@ -2593,6 +2597,7 @@ public partial class SettingsWindow : Window
     /// </summary>
     private async Task<UnsavedSettingsChoice> ConfirmUnsavedChangesAsync(IReadOnlyList<SettingChange> changes)
     {
+        if (!_committed.ConfirmDiscardSettingsChanges) return UnsavedSettingsChoice.Apply; // remembered "Apply and close"
         if (UnsavedChangesPromptForTests is { } prompt) return prompt(changes);
         var (dialog, dontRemind) = BuildUnsavedChangesDialog(changes);
         var result = await dialog.ShowDialog<int>(this);
@@ -2600,7 +2605,14 @@ public partial class SettingsWindow : Window
         {
             // Persist this one preference even though every other staged change is intentionally discarded.
             _committed.ConfirmDiscardSettingsChanges = false;
+            _committed.UnsavedSettingsRememberedChoice = "Ask";
             _apply(_committed.CloneState(), true);
+        }
+        else if (result == 2 && dontRemind.IsChecked == true)
+        {
+            // Saved by the Apply that follows: the box and the remembered answer go in with the other changes.
+            _committed.UnsavedSettingsRememberedChoice = "Apply";
+            ConfirmDiscardSettingsCheck.IsChecked = false;
         }
         return result switch { 1 => UnsavedSettingsChoice.Discard, 2 => UnsavedSettingsChoice.Apply, _ => UnsavedSettingsChoice.KeepEditing };
     }

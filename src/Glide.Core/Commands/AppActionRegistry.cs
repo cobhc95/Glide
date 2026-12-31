@@ -368,6 +368,14 @@ public static class AppActionRegistry
             Description = "Opens Settings > Windows & developer > Back up and restore and imports a .glidebackup file: you choose what to import and confirm first."
         },
 
+        // 5.2.12: scroll a zoomed picture with the keyboard (rebindable like every hotkey).
+        Cmd("view.scrollUp", "Scroll up", "Viewing", GlideCommand.ScrollUp, ["Up"], ["scroll", "pan", "arrow", "move picture", "zoomed"]),
+        Cmd("view.scrollDown", "Scroll down", "Viewing", GlideCommand.ScrollDown, ["Down"], ["scroll", "pan", "arrow", "move picture", "zoomed"]),
+        Cmd("view.scrollLeft", "Scroll left", "Viewing", GlideCommand.ScrollLeft, [], ["scroll", "pan", "arrow", "move picture", "zoomed"]),
+        Cmd("view.scrollRight", "Scroll right", "Viewing", GlideCommand.ScrollRight, [], ["scroll", "pan", "arrow", "move picture", "zoomed"]),
+
+        Cmd("file.openWith", "Open with… (choose a program)", "File", GlideCommand.OpenWithDialog, [], ["open with", "choose program", "another app", "external program", "editor"]) with { Inputs = NoGesture, Description = "Shows the Windows \"Open with\" chooser for the current image." },
+
         // Same operation as folder.exploreParent (both run the title-bar Show in Explorer action). Kept as its own
         // entry for the legacy gesture id "showInExplorer", the title-bar button file.locate and menu wording.
         new("file.showInExplorer", "Show in Explorer (select current image)", "File", GlideCommand.OpenContainingFolder)
@@ -477,8 +485,8 @@ public static class AppActionRegistry
         "folder.previous", "folder.next", "navigation.toggleLoopFolder", "slideshow.startPause", "view.info", "view.rotateLeft", "view.rotateRight",
         "view.flipHorizontal", "view.flipVertical", "nav.next", "nav.previous", "nav.first", "nav.last", "view.fit",
         "view.fitWidth", "view.fitHeight", "view.fitWindow", "view.actual", "view.toggleFitActual", "view.zoomIn",
-        "view.zoomOut", "gif.playPause", "gif.previousFrame", "gif.nextFrame", "pdf.previousPage", "pdf.nextPage", "file.copyImage", "file.copyFile",
-        "file.copyName", "file.copyFolder", "file.copyPath", "file.rename", "file.delete", "file.deletePermanently", "file.print", "file.save",
+        "view.zoomOut", "view.scrollUp", "view.scrollDown", "view.scrollLeft", "view.scrollRight", "gif.playPause", "gif.previousFrame", "gif.nextFrame", "pdf.previousPage", "pdf.nextPage", "file.copyImage", "file.copyFile",
+        "file.openWith", "file.copyName", "file.copyFolder", "file.copyPath", "file.rename", "file.delete", "file.deletePermanently", "file.print", "file.save",
         // external.1-3 are not listed: they work in image AND Explorer tabs (in an Explorer tab on the selected image, see MainWindow.LaunchExternal).
         "file.saveAs", "nav.jumpForward10", "nav.jumpBack10", "view.zoom200",
         "selection.export", "overlay.resetZoom", "overlay.bringFront", "overlay.saveLayout", "overlay.clear",

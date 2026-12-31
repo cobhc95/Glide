@@ -145,5 +145,12 @@ public enum GlideCommand
     /// <summary>Shows the next page of the PDF in the viewer. Appended (5.2.2, issue #6).</summary>
     PdfNextPage,
     /// <summary>Undo the last delete: restores items from the Recycle Bin (or cancels a pending delayed delete). Ctrl+Z. Appended (5.2.4).</summary>
-    UndoDelete
+    UndoDelete,
+    /// <summary>Scroll a zoomed picture (Up / Down by default; left / right unassigned). Appended (5.2.12).</summary>
+    ScrollUp,
+    ScrollDown,
+    ScrollLeft,
+    ScrollRight,
+    /// <summary>The Windows "Open with" chooser for the current image. Appended (5.2.11).</summary>
+    OpenWithDialog
 }

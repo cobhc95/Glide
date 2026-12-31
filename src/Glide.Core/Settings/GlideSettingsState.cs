@@ -80,6 +80,8 @@ public sealed record GlideSettingsState
     public bool ShowHomeTips { get; set; } = true;
     public bool ShowRecentOnHome { get; set; } = true;
     public bool ConfirmDiscardSettingsChanges { get; set; } = true;
+    /// <summary>"Ask", or "Apply" when "Don't remind me again" was ticked with "Apply and close". Used only while the warning is off.</summary>
+    public string UnsavedSettingsRememberedChoice { get; set; } = "Ask";
 
     // Updates (5.0.1). Two real settings (Settings > General & startup > Updates) ...
     /// <summary>Check GitHub once a day for a newer Glide and offer to open its release page. Nothing is ever downloaded or installed.</summary>

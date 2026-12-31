@@ -1433,17 +1433,20 @@ public partial class MainWindow
             // executes after the first dialog closes.
             if (_navigationBoundaryPromptActive) return null;
             var decision = await ConfirmHierarchicalFolderBoundaryAsync(result);
-            if (!decision.Continue) return null;
-            if (decision.DontRemindAgain)
+            if (decision.Remember)
             {
-                _settings.ConfirmHierarchicalFolderTraversal = false;
+                // "Continue" remembered: stop asking. "Stay here" remembered: stop entering nearby branches (the
+                // "Continue into nearby folder branches" setting, so it can be turned back on in Settings).
+                if (decision.Continue) _settings.ConfirmHierarchicalFolderTraversal = false;
+                else _settings.HierarchicalFolderTraversal = false;
                 SaveSettingsAndPublish();
             }
+            if (!decision.Continue) return null;
         }
         return result;
     }
 
-    private async Task<(bool Continue, bool DontRemindAgain)> ConfirmHierarchicalFolderBoundaryAsync(SiblingFolderNavigationResult result)
+    private async Task<(bool Continue, bool Remember)> ConfirmHierarchicalFolderBoundaryAsync(SiblingFolderNavigationResult result)
     {
         // Modal navigation prompts are command barriers, not pauses in a producer. Any rapid producer
         // that reached this boundary is cancelled, stale wheel/deferred commands are discarded, and
@@ -1454,9 +1457,9 @@ public partial class MainWindow
 
         var accepted = false;
         var decided = false;
-        var remember = new CheckBox { Content = "Don't remind me again" };
+        var remember = new CheckBox { Content = "Remember my choice" };
         var proceed = new Button { Content = "Continue", MinWidth = 96 };
-        var cancel = new Button { Content = "Cancel", MinWidth = 96 };
+        var cancel = new Button { Content = "Stay here", MinWidth = 96 };
         var dialog = CreateContentSizedDialog("Continue to nearby folder?", 460, 640);
         PopupPlacementStore.Track(dialog, "folder-boundary-confirm");
         proceed.Click += (_, _) => { accepted = true; decided = true; dialog.Close(); };
@@ -1490,7 +1493,7 @@ public partial class MainWindow
         try
         {
             await ShowOwnedDialogAsync(dialog);
-            return decided ? (accepted, accepted && remember.IsChecked == true) : (false, false);
+            return decided ? (accepted, remember.IsChecked == true) : (false, false);
         }
         finally
         {

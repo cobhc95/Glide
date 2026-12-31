@@ -86,13 +86,18 @@ public static class GestureInputs
     /// <summary>Mouse side button 2 (XButton2, "Forward"). Default (5.0.8): pass-through, not used by Glide.</summary>
     public const string ForwardButton = "forwardButton";
 
-    public static readonly string[] All = [LeftClick, RightClick, MiddleClick, DoubleLeft, DoubleRight, LeftDrag, RightDrag, MiddleDrag, Wheel, RightWheel, BackButton, ForwardButton];
+    /// <summary>Precision touchpad: two-finger swipes and pinch (delivered by Windows as fine-grained wheel messages).</summary>
+    public const string SwipeVertical = "swipeVertical";
+    public const string SwipeHorizontal = "swipeHorizontal";
+    public const string Pinch = "pinch";
+
+    public static readonly string[] All = [SwipeVertical, SwipeHorizontal, Pinch, LeftClick, RightClick, MiddleClick, DoubleLeft, DoubleRight, LeftDrag, RightDrag, MiddleDrag, Wheel, RightWheel, BackButton, ForwardButton];
 
     public static GestureInputKind KindOf(string? input) => input switch
     {
         DoubleLeft or DoubleRight => GestureInputKind.DoubleClick,
         LeftDrag or RightDrag or MiddleDrag => GestureInputKind.Drag,
-        Wheel or RightWheel => GestureInputKind.Wheel,
+        Wheel or RightWheel or SwipeVertical or SwipeHorizontal or Pinch => GestureInputKind.Wheel,
         _ => GestureInputKind.Click
     };
 
@@ -108,6 +113,9 @@ public static class GestureInputs
         MiddleDrag => "Middle-drag",
         Wheel => "Wheel",
         RightWheel => "Right button + wheel",
+        SwipeVertical => "Touchpad swipe up / down",
+        SwipeHorizontal => "Touchpad swipe left / right",
+        Pinch => "Touchpad pinch",
         BackButton => "Mouse back button",
         ForwardButton => "Mouse forward button",
         _ => input ?? string.Empty
@@ -338,6 +346,9 @@ public static class GestureCatalog
         S("wheel.windowedCtrl", GestureAreas.Windowed, GestureInputs.Wheel, GestureModifiers.Ctrl),
         S("wheel.windowedShift", GestureAreas.Windowed, GestureInputs.Wheel, GestureModifiers.Shift),
         S("wheel.windowedAlt", GestureAreas.Windowed, GestureInputs.Wheel, GestureModifiers.Alt),
+        S("touchpad.windowedSwipeVertical", GestureAreas.Windowed, GestureInputs.SwipeVertical),
+        S("touchpad.windowedSwipeHorizontal", GestureAreas.Windowed, GestureInputs.SwipeHorizontal),
+        S("touchpad.windowedPinch", GestureAreas.Windowed, GestureInputs.Pinch),
         // Default = ordinary wheel behaviour. Any other action consumes the right button, so the
         // context menu does not open when it is released after scrolling.
         S("wheel.rightHeld", GestureAreas.Windowed, GestureInputs.RightWheel),
@@ -352,6 +363,9 @@ public static class GestureCatalog
         S("wheel.fullscreenCtrl", GestureAreas.Fullscreen, GestureInputs.Wheel, GestureModifiers.Ctrl),
         S("wheel.fullscreenShift", GestureAreas.Fullscreen, GestureInputs.Wheel, GestureModifiers.Shift),
         S("wheel.fullscreenAlt", GestureAreas.Fullscreen, GestureInputs.Wheel, GestureModifiers.Alt),
+        S("touchpad.fullscreenSwipeVertical", GestureAreas.Fullscreen, GestureInputs.SwipeVertical),
+        S("touchpad.fullscreenSwipeHorizontal", GestureAreas.Fullscreen, GestureInputs.SwipeHorizontal),
+        S("touchpad.fullscreenPinch", GestureAreas.Fullscreen, GestureInputs.Pinch),
 
         S("background.doubleLeft", GestureAreas.Background, GestureInputs.DoubleLeft),
         S("drag.leftEmpty", GestureAreas.Background, GestureInputs.LeftDrag),
@@ -416,6 +430,9 @@ public static class GestureCatalog
         ["wheel.windowedCtrl"] = "zoom",
         ["wheel.windowedShift"] = "as wheel",
         ["wheel.windowedAlt"] = "as wheel",
+        ["touchpad.windowedSwipeVertical"] = "scroll a zoomed picture, else as wheel",
+        ["touchpad.windowedSwipeHorizontal"] = "scroll a zoomed picture, else previous / next",
+        ["touchpad.windowedPinch"] = "zoom",
         ["wheel.rightHeld"] = "as wheel",
         ["fullscreen.leftClickImage"] = "next image",
         ["fullscreen.rightClickImage"] = "previous image",
@@ -427,6 +444,9 @@ public static class GestureCatalog
         ["wheel.fullscreenCtrl"] = "zoom",
         ["wheel.fullscreenShift"] = "as wheel",
         ["wheel.fullscreenAlt"] = "as wheel",
+        ["touchpad.fullscreenSwipeVertical"] = "scroll a zoomed picture, else as wheel",
+        ["touchpad.fullscreenSwipeHorizontal"] = "scroll a zoomed picture, else previous / next",
+        ["touchpad.fullscreenPinch"] = "zoom",
         ["background.doubleLeft"] = "enter fullscreen",
         ["drag.leftEmpty"] = "move the window",
         ["drag.rightEmpty"] = "context menu",
